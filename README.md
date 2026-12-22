@@ -81,8 +81,8 @@ Every page is on from the start. To switch one off or back on, open Setup, then 
 
 ## Turning things on (Setup, then Settings)
 
-- **Getting paid.** Paste a Stripe secret key. A restricted key that can write Checkout Sessions and PaymentIntents is
-  safest. Money goes straight to your Stripe account. PayPal needs a client ID and secret; Square needs an access
+- **Getting paid.** In Stripe, open API keys, press Create secret key, choose Full access (except sensitive permissions),
+  and paste the key here. Stripe shows it only once. Money goes straight to your Stripe account. PayPal needs a client ID and secret; Square needs an access
   token and location ID.
 - **Autopay.** Needs Stripe. On their first card payment a client can check a box to save the card, and later
   installments are charged on their due dates. They can turn it off from their page at any time.
@@ -199,10 +199,12 @@ Every page is on from the start. To switch one off or back on, open Setup, then 
   one any time, download one as a file, and restore one with a click. A restore can itself be undone.
 - **Is it working?** Setup, then Status, shows whether email, payments and automations are running, which version
   you have, and whether a new one is ready.
-- **Locked out?** On the login page press "Forgot your password?" and follow the three steps: you add a secret named
-  `RESET_CODE` to the CRM in your Cloudflare account, then type it with a new password. It works from a phone, each code
-  works once, and it turns 2-step sign-in off so a lost phone cannot keep you out. (From this folder,
-  `node scripts/reset-password.mjs you@yourstudio.com "a new password"` does the same.)
+- **Forgot your password?** Press "Forgot your password?" on the login page and Elevate emails you a link. It works once, for 30
+  minutes, and needs your email connected (Setup checklist). 2-step sign-in stays on.
+- **No email connected, or lost your 2-step phone too?** On the same screen press "Reset it through Cloudflare": you add a secret
+  named `RESET_CODE` to the CRM in your Cloudflare account, then type it with a new password. It works from a phone, each code
+  works once, and it turns 2-step sign-in off. (From this folder, `node scripts/reset-password.mjs you@yourstudio.com "a new
+  password"` does the same.)
 - **Contracts.** The contract templates are starting points, not legal advice. Have a lawyer in your state review
   yours, and ask about saving cards before turning on autopay.
 - **Your own domain.** In Cloudflare, open your Worker, then Settings, then Domains & Routes, to use an address like

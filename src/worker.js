@@ -8,8 +8,8 @@ import { createApp, json, raw, HttpError } from './http.js';
 import { makeEngine, VERSION, BUILD, emailHtml, emailPlain } from './engine.gen.js';
 import { makeZonedDate, validZone } from './zdate.js';
 import { parseIcs } from './ics.js';
-import { brandFrom } from './brand.js';
-import { mountGalleries, GALLERY_SQL, GALLERY_SQL2, GALLERY_SQL3, GALLERY_SQL4, GALLERY_SQL5 } from './gallery.js';
+import { brandFrom, siteFacts, sitePages, slimPage, textLines, cleanLines } from './brand.js';
+import { mountGalleries, GALLERY_SQL, GALLERY_SQL2, GALLERY_SQL3, GALLERY_SQL4, GALLERY_SQL5, GALLERY_SQL6, smallStore, bothStores } from './gallery.js';
 import { mountSite, SITE_SQL, SITE_SQL2, SITE_SQL3 } from './site.js';
 import { smtpSend, imapNew } from './mail.js';
 
@@ -45,7 +45,7 @@ const RESEND_URL = () => VARS.RESEND_API_URL || 'https://api.resend.com';
 const paypalUrl = sandbox => VARS.PAYPAL_API_URL || (sandbox ? 'https://api-m.sandbox.paypal.com' : 'https://api-m.paypal.com');
 const squareUrl = sandbox => VARS.SQUARE_API_URL || (sandbox ? 'https://connect.squareupsandbox.com' : 'https://connect.squareup.com');
 const defaultZone = () => (VARS.TZ && validZone(VARS.TZ) ? VARS.TZ : 'America/New_York');
-const KEYS = ['settings', 'contacts', 'projects', 'invoices', 'contracts', 'proposals', 'forms', 'formSends', 'emailTpls', 'contractTpls', 'planTpls', 'packages', 'addons', 'workflows', 'runs', 'tasks', 'messages', 'appts', 'expenses', 'time', 'texts', 'hub', 'subscribers', 'campaigns', 'agreements', 'orders'];   // keep the same as KEYS in public/js/core.js
+const KEYS = ['settings', 'contacts', 'projects', 'invoices', 'contracts', 'proposals', 'forms', 'formSends', 'emailTpls', 'contractTpls', 'planTpls', 'packages', 'addons', 'workflows', 'runs', 'tasks', 'messages', 'appts', 'expenses', 'time', 'texts', 'hub', 'subscribers', 'campaigns', 'agreements', 'orders', 'autolog'];   // keep the same as KEYS in public/js/core.js
 
 /* ---------- database (Cloudflare D1) ---------- */
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -110,7 +110,13 @@ const MIGRATIONS = [
   // 2.46.0: a comment on a film remembers the moment it was written at (seconds into the film; -1 for a note that has none).
   { v: 15, sql: ['select 1'], columns: [['gallery_notes', 't', 'integer not null default -1']] },
   // 2.75.0: how far people get through a public form. Counts only (opened, started, each question answered, sent), by day. Nothing about who.
-  { v: 16, sql: ['create table if not exists form_stats(studio_id text not null, token text not null, day text not null, k text not null, n integer not null default 0, primary key (studio_id, token, day, k))'] }
+  { v: 16, sql: ['create table if not exists form_stats(studio_id text not null, token text not null, day text not null, k text not null, n integer not null default 0, primary key (studio_id, token, day, k))'] },
+  // links for a forgotten password: only a fingerprint of each link is kept
+  { v: 17, sql: ['create table if not exists password_resets(id text primary key, user_id text not null, created_at text not null, expires_at text not null)', 'create index if not exists password_resets_user on password_resets(user_id)'] },
+  // 2.89.0: galleries without Cloudflare's file storage: small pictures kept in the database
+  { v: 18, sql: GALLERY_SQL6 },
+  // 2.91.0: how many still frames of a film are kept, for gallery designs
+  { v: 19, sql: ['select 1'], columns: [['gallery_items', 'stills', 'integer not null default 0']] }
 ];
 const SCHEMA_NOW = MIGRATIONS[MIGRATIONS.length - 1].v;
 // Queries are written the common way ($1, now(), interval) and translated once for D1.
@@ -226,20 +232,23 @@ const SECRETS_SQL = 'select key, val from secrets where studio_id=$1';
 async function studioCfg(studioId, have) {
   const rows = have || await q(SECRETS_SQL, [studioId]), s = {}; rows.forEach(r => s[r.key] = unseal(r.val));
   const resendKey = s.resend_key || VARS.RESEND_API_KEY || '', gmail = !!(s.gmail_user && s.gmail_pass), outlook = !gmail && s.mail_via === 'outlook' && !!s.composio_key && !!s.outlook_acct, fromEmail = gmail ? s.gmail_user : outlook ? s.outlook_addr || '' : s.from_email || VARS.EMAIL_FROM || '';
-  return { vapid: s.vapid || '', push: s.push_on === '1', composioKey: s.composio_key || '', composio: !!s.composio_key, composioWh: s.composio_wh || '', composioWhId: s.composio_whid || '', composioZoom: s.composio_zoom || '', metaPixel: s.meta_pixel || '', metaToken: s.meta_token || '', meta: !!(s.meta_pixel && s.meta_token), stripeKey: s.stripe_key || '', stripeWh: s.stripe_wh || '', resendKey, fromEmail, stripe: !!s.stripe_key, email: gmail || outlook || !!(resendKey && isEmail(fromEmail)), outlook, outlookAcct: s.outlook_acct || '', outlookAddr: s.outlook_addr || '', outlookState: s.outlook_state || '', gmail, gmailUser: s.gmail_user || '', gmailPass: s.gmail_pass || '', mailState: s.mail_state || '', mailNote: s.mail_note || '', mailAt: s.mail_at || '', test: s.test_pay === '1',   /* off unless the owner turns it on: a real client must never be offered a pretend payment */
+  // Big sends to the email list go through Resend when it is set up, whatever the everyday email is connected to.
+  const bulkFrom = s.from_email || VARS.EMAIL_FROM || '', bulk = resendKey && isEmail(bulkFrom) ? { resendKey, fromEmail: bulkFrom } : null;
+  return { bulk, vapid: s.vapid || '', push: s.push_on === '1', composioKey: s.composio_key || '', composio: !!s.composio_key, composioWh: s.composio_wh || '', composioWhId: s.composio_whid || '', composioZoom: s.composio_zoom || '', metaPixel: s.meta_pixel || '', metaToken: s.meta_token || '', meta: !!(s.meta_pixel && s.meta_token), stripeKey: s.stripe_key || '', stripeWh: s.stripe_wh || '', resendKey, fromEmail, stripe: !!s.stripe_key, email: gmail || outlook || !!(resendKey && isEmail(fromEmail)), outlook, outlookAcct: s.outlook_acct || '', outlookAddr: s.outlook_addr || '', outlookState: s.outlook_state || '', gmail, gmailUser: s.gmail_user || '', gmailPass: s.gmail_pass || '', mailState: s.mail_state || '', mailNote: s.mail_note || '', mailAt: s.mail_at || '', test: s.test_pay === '1',   /* off unless the owner turns it on: a real client must never be offered a pretend payment */
     paypalId: s.paypal_id || '', paypalSecret: s.paypal_secret || '', paypalSandbox: s.paypal_sandbox === '1', paypal: !!(s.paypal_id && s.paypal_secret),
     squareToken: s.square_token || '', squareLocation: s.square_location || '', squareSandbox: s.square_sandbox === '1', square: !!(s.square_token && s.square_location),
     icsIn: s.ics_in || '', feedToken: s.feed_token || '', icsAt: s.ics_at || '', icsNote: s.ics_note || '',
     calendly: !!s.calendly_key, calendlyKey: s.calendly_key || '', calendlyToken: s.calendly_token || '', calendlyHook: s.calendly_hook || '',
     twilioSid: s.twilio_sid || '', twilioToken: s.twilio_token || '', twilioFrom: s.twilio_from || '', twilioWa: s.twilio_wa || '', twilio: !!(s.twilio_sid && s.twilio_token && s.twilio_from), hubLogins: s.hub_logins || '',
     metaAds: s.meta_ad_account || '', metaAdsToken: s.meta_ads_token || '',
+    formHook: s.form_hook || '',
     manychatKey: s.manychat_key || '', manychatHook: s.manychat_hook || '', manychat: !!(s.manychat_key && s.manychat_hook),
     cfToken: s.cf_token || '', cfAccount: s.cf_account || '', registrar: !!(s.cf_token && s.cf_account),
     sendblueKey: s.sendblue_key || '', sendblueSecret: s.sendblue_secret || '', sendblueFrom: s.sendblue_from || '', sendblueHook: s.sendblue_hook || '', sendblue: !!(s.sendblue_key && s.sendblue_secret && s.sendblue_from),
     hostIcs: Object.keys(s).filter(k => k.startsWith('hics_') && s[k]).reduce((o, k) => (o[k.slice(5)] = s[k], o), {}),
     ai: !!(s.ai_key && s.ai_provider), aiProvider: s.ai_provider || '', aiKey: s.ai_key || '', aiModel: s.ai_model || '' };
 }
-const pubCfg = cfg => ({ stripe: cfg.stripe, paypal: cfg.paypal, square: cfg.square, test: cfg.test, email: cfg.email });
+const pubCfg = cfg => ({ stripe: cfg.stripe, paypal: cfg.paypal, square: cfg.square, test: cfg.test, email: cfg.email, bulk: cfg.bulk ? cfg.bulk.fromEmail : '' });
 const putSecret = (sid, k, v) => (v === '' ? q('delete from secrets where studio_id=$1 and key=$2', [sid, k]) : q('insert into secrets(studio_id, key, val) values($1,$2,$3) on conflict (studio_id, key) do update set val = excluded.val', [sid, k, seal(v)]));
 
 /* ---------- reading and saving a studio's data ----------
@@ -302,6 +311,17 @@ async function peekStudio(by, val, base, keys, fn) {
   eng.load('{' + Object.keys(text).map(k => JSON.stringify(k) + ':' + text[k]).join(',') + '}', cfg.email);
   return { out: await fn({ cfg, studio, zone, call: (expr, args) => eng.run(expr, args) }), cfg, studio };
 }
+/* Where a lead's event is, for the workflow checks about distance. Both tables ship with Elevate, so no map service is asked.
+   A place that is not in them comes back as unknown, and the check then says no. */
+let zipTable = null, cityTable = '';
+async function findPlaces(list) {
+  const get = async p => { const r = await VARS.ASSETS.fetch(new Request(new URL(p, 'https://assets.invalid'))); if (r.status !== 200) throw new Error('missing ' + p); return r; };
+  if (!zipTable) zipTable = new DataView(await (await get('/data/zips.bin')).arrayBuffer()); if (!cityTable) cityTable = await (await get('/data/cities.txt')).text();
+  const zip = z => { const n = Number(z); let lo = 0, hi = zipTable.byteLength / 7 - 1; while (lo <= hi) { const mid = (lo + hi) >> 1, o = mid * 7, v = zipTable.getUint8(o) * 65536 + zipTable.getUint16(o + 1); if (v === n) return { lat: zipTable.getInt16(o + 3) / 100, lon: zipTable.getInt16(o + 5) / 100 }; if (v < n) lo = mid + 1; else hi = mid - 1; } return null; };
+  const row = i => { const p = cityTable.slice(i + 1, cityTable.indexOf('\n', i + 1)).split('|'); return { lat: Number(p[2]) / 100, lon: Number(p[3]) / 100 }; };
+  const city = k => { const at = cityTable.indexOf('\n' + k); if (at < 0) return null; return k.endsWith('|') && cityTable.indexOf('\n' + k, at + 1) >= 0 ? null : row(at); };   // a city name used in two states, with no state given, stays unknown
+  return list.map(x => Object.assign({ id: x.id, k: x.k }, /^\d{5}$/.test(x.k) ? zip(x.k) : /^[a-z0-9 ]+\|([A-Z]{2})?$/.test(x.k) ? city(x.k.endsWith('|') ? x.k : x.k + '|') : null));
+}
 async function runStudio(studioId, base, fn, incoming, opts) {
   const [[studio], docRows, secretRows] = await qAll([['select id, slug, name from studios where id=$1', [studioId]], ['select key, body, ver from docs where studio_id=$1', [studioId]], [SECRETS_SQL, [studioId]]]);
   if (!studio) throw new HttpError(404, 'Studio not found.');
@@ -322,6 +342,7 @@ async function runStudio(studioId, base, fn, incoming, opts) {
   if (incoming && incoming.patch) { const r = eng.patch(incoming.patch, same, (opts && opts.see) || null); Object.assign(has, r.holds); if (validZone(r.tz)) zone.tz = r.tz; }
   const api = { cfg, studio, zone, extraEvents: [], call: (expr, args) => eng.run(expr, args) };
   const out = await fn(api);
+  { const want = api.call('geoWanted()'); if (want.length) { const got = await findPlaces(want).catch(e => { console.error('places', e.message); return want; }); api.call('geoSave(a)', got); try { api.call('(ensureTokens(mkToken), tick(), true)'); } catch (e) { console.error('tick after places', e.message); } } }
   if (opts && opts.autopay) await runAutopay(api, studioId).catch(e => console.error('autopay', studioId, e.message));
   await eng.pending();
   await deliverMail(api);
@@ -450,28 +471,40 @@ async function pullOutlook(studioId, cfg) {
     let state = null; try { state = JSON.parse(cfg.outlookState); } catch (e) { state = null; }
     if (!state || !state.since) { await putSecret(studioId, 'outlook_state', JSON.stringify({ since: new Date().toISOString() })); }
     else {
-      const wanted = new Set(((await withStudio(studioId, null, api => api.call('contactEmails()'))).out || []).map(x => String(x).toLowerCase())), f = await outlookFields(cfg.composioKey, 'OUTLOOK_LIST_MESSAGES'), args = {};
+      const look = await mailLook(studioId, cfg.outlookAddr || cfg.fromEmail), wanted = new Set((look.wanted || []).map(x => String(x).toLowerCase())), own = look.own, f = await outlookFields(cfg.composioKey, 'OUTLOOK_LIST_MESSAGES'), args = {};
       if ('folder' in f) args.folder = 'inbox'; if ('top' in f || !Object.keys(f).length) args.top = 30; if ('received_date_time_ge' in f) args.received_date_time_ge = state.since; else if ('filter' in f) args.filter = `receivedDateTime ge ${state.since}`; if ('orderby' in f) args.orderby = (f.orderby || {}).type === 'array' ? ['receivedDateTime desc'] : 'receivedDateTime desc';
       const r = await outlookRun(cfg, studioId, 'OUTLOOK_LIST_MESSAGES', args); if (!r.successful) throw new Error(String(r.error || 'Outlook did not answer'));
-      let newest = state.since; const out = [];
+      let newest = state.since; const out = [], leads = [];
       for (const m of outlookList(r.data)) {
-        const at = String(m.receivedDateTime || m.received_date_time || ''), from = String((((m.from || m.sender || {}).emailAddress || {}).address) || '').toLowerCase(); if (!at || at <= state.since) continue; if (at > newest) newest = at; if (!wanted.has(from)) continue;
-        const b = m.body || {}, text = /html/i.test(b.contentType || '') ? htmlText(b.content) : String(b.content || m.bodyPreview || ''); out.push({ from, subject: String(m.subject || ''), text: text.slice(0, 8000), date: at, mid: String(m.internetMessageId || m.id || '').slice(0, 300) });
+        const at = String(m.receivedDateTime || m.received_date_time || ''), from = String((((m.from || m.sender || {}).emailAddress || {}).address) || '').toLowerCase(); if (!at || at <= state.since) continue; if (at > newest) newest = at;
+        const b = m.body || {}, text = /html/i.test(b.contentType || '') ? htmlText(b.content) : String(b.content || m.bodyPreview || '');
+        if (own.includes(from) && /\+lead@/i.test(JSON.stringify(m.toRecipients || m.to_recipients || []))) { leads.push({ from, subject: String(m.subject || ''), text: text.slice(0, 12000), date: at, mid: String(m.internetMessageId || m.id || '').slice(0, 300) }); continue; }
+        if (look.forms.includes(from) && !own.includes(from)) { leads.push({ from, form: true, subject: String(m.subject || ''), text: text.slice(0, 12000), date: at, mid: String(m.internetMessageId || m.id || '').slice(0, 300) }); continue; }
+        if (!wanted.has(from)) continue; out.push({ from, subject: String(m.subject || ''), text: text.slice(0, 8000), date: at, mid: String(m.internetMessageId || m.id || '').slice(0, 300) });
       }
       if (out.length) await withStudio(studioId, null, api => api.call('inboundEmail(a)', out.slice(0, 20)));
+      if (leads.length) await withStudio(studioId, null, api => api.call('inboundLeads(a)', leads.slice(0, 20)));
       await putSecret(studioId, 'outlook_state', JSON.stringify({ since: newest }));
     }
   } catch (e) { note = 'Could not check Outlook for replies: ' + String(e.message || e).slice(0, 120); }
   await putSecret(studioId, 'mail_at', new Date().toISOString()); await putSecret(studioId, 'mail_note', note);
 }
 // Looks in the connected Gmail inbox for new mail from known contacts and files it under the right client.
+/* Forward an inquiry and it becomes a lead: the owner sends it to their own address with +lead in it (sam+lead@gmail.com), which
+   lands in the inbox Elevate already reads. Only mail from the owner or someone who can sign in counts. */
+const leadAddress = a => String(a || '').toLowerCase().replace(/^([^@+]+)(\+[^@]*)?@/, '$1+lead@');
+async function mailLook(studioId, box) {
+  const us = await q("select u.email from memberships m join users u on u.id = m.user_id where m.studio_id=$1 and m.role <> 'crew'", [studioId]), r = (await withStudio(studioId, null, api => api.call('({ wanted: contactEmails(), own: S.settings.studio.email, forms: formSenders() })'))).out;
+  return { wanted: r.wanted, forms: r.forms || [], own: [...new Set([box, r.own].concat(us.map(u => u.email)).map(x => String(x || '').trim().toLowerCase()).filter(Boolean))] };
+}
 async function pullMail(studioId) {
   const cfg = await studioCfg(studioId); if (cfg.outlook) return pullOutlook(studioId, cfg); if (!cfg.gmail) return;
   let note = '';
   try {
-    const wanted = (await withStudio(studioId, null, api => api.call('contactEmails()'))).out; let state = null; try { state = JSON.parse(cfg.mailState); } catch (e) { state = null; }
-    const r = await imapNew(imapHost(cfg), state, wanted);
+    const { wanted, own, forms } = await mailLook(studioId, cfg.gmailUser); let state = null; try { state = JSON.parse(cfg.mailState); } catch (e) { state = null; }
+    const r = await imapNew(imapHost(cfg), state, wanted, { to: leadAddress(cfg.gmailUser), from: own, forms: forms.filter(x => !own.includes(x)) });
     if (r.messages.length) await withStudio(studioId, null, api => api.call('inboundEmail(a)', r.messages));
+    if (r.leads && r.leads.length) await withStudio(studioId, null, api => api.call('inboundLeads(a)', r.leads));
     await putSecret(studioId, 'mail_state', JSON.stringify(r.state));
   } catch (e) { note = 'Could not check Gmail for replies: ' + String(e.message || e).slice(0, 120); }
   await putSecret(studioId, 'mail_at', new Date().toISOString()); await putSecret(studioId, 'mail_note', note);
@@ -564,13 +597,17 @@ async function deliverTexts(api) {
 }
 /* ---------- campaigns: a few emails a minute, each claimed first so none goes twice ---------- */
 async function deliverCampaigns(api) {
-  if (!api.cfg.email) return; const list = api.call('campaignBatch(a)', 10); if (!list.length) return;
-  const st = api.call('({ name: S.settings.studio.name, email: S.settings.studio.email })'), sid = api.studio.id;
-  for (const m of list) {
-    const key = 'camp:' + m.cid + ':' + m.sid, [mine] = await q("insert into sent(studio_id, id, status) values($1,$2,'claimed') on conflict do nothing returning id", [sid, key]); if (!mine) continue;
-    let ok = false; try { const r = await sendOne(api.cfg, st, m); ok = !!r && r.status === 'sent'; } catch (e) { console.error('campaign send', e.message); }
-    await q('update sent set status=$1 where studio_id=$2 and id=$3', [ok ? 'sent' : 'failed', sid, key]); api.call('campaignMark(a)', { cid: m.cid, ok });
-  }
+  const bulk = api.cfg.bulk; if (!api.cfg.email && !bulk) return; const list = api.call('campaignBatch(a)', { n: bulk ? 100 : 10, bulk: !!bulk }); if (!list.length) return;
+  const st = api.call('({ name: S.settings.studio.name, email: S.settings.studio.email })'), sid = api.studio.id, keys = JSON.stringify(list.map(m => m.key)), got = new Set((await q("insert into sent(studio_id, id, status) select $1, value, 'claimed' from json_each($2) where true on conflict do nothing returning id", [sid, keys])).map(r => r.id)), go = list.filter(m => got.has(m.key)); if (!go.length) return;
+  const mark = async (l, ok) => { if (!l.length) return; await q('update sent set status=$1 where studio_id=$2 and id in (select value from json_each($3))', [ok ? 'sent' : 'failed', sid, JSON.stringify(l.map(m => m.key))]); l.forEach(m => api.call('campaignMark(a)', { cid: m.cid, step: m.step, ok })); };
+  if (bulk) { const r = await resendBatch(bulk, st, go); if (r === 'later') { await q('delete from sent where studio_id=$1 and id in (select value from json_each($2))', [sid, JSON.stringify(go.map(m => m.key))]); api.call('campaignAgain(a)', { list: go.map(m => ({ cid: m.cid, sid: m.sid, step: m.step })) }); } else await mark(go, r === 'sent'); return; }
+  for (const m of go) { let ok = false; try { const r = await sendOne(api.cfg, st, m); ok = !!r && r.status === 'sent'; } catch (e) { console.error('campaign send', e.message); } await mark([m], ok); }
+}
+// Up to 100 list emails in one request to Resend. "later" means its limit was reached or it was unreachable, so nothing went out and they wait an hour.
+async function resendBatch(b, st, list) {
+  const name = String(st.name).replace(/[<>"\r\n]/g, ''), body = list.map(m => ({ from: `${name} <${b.fromEmail}>`, to: [m.to], subject: String(m.subject).replace(/[\r\n]+/g, ' ').slice(0, 300), text: emailPlain(m.body), html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#222">${emailHtml(m.body)}</div>`, ...(isEmail(st.email) ? { reply_to: st.email } : {}), ...(m.unsub ? { headers: { 'List-Unsubscribe': `<${m.unsub}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } } : {}) }));
+  try { const r = await fetch(RESEND_URL() + '/emails/batch', { method: 'POST', headers: { Authorization: 'Bearer ' + b.resendKey, 'Content-Type': 'application/json', 'Idempotency-Key': sha(list.map(m => m.key).join('|')).slice(0, 64) }, signal: AbortSignal.timeout(20000), body: JSON.stringify(body) }); if (r.ok) return 'sent'; const j = await r.json().catch(() => ({})); console.error('resend batch', r.status, String(j.message || '').slice(0, 160)); return r.status === 429 || r.status >= 500 ? 'later' : 'failed'; }
+  catch (e) { console.error('resend batch', e.message); return 'later'; }
 }
 
 /* ---------- outgoing webhooks ---------- */
@@ -637,6 +674,7 @@ async function stripeReq(key, method, pathname, params, idem) {
   let r, j;
   try { r = await fetch(STRIPE_URL() + pathname, { method, headers: Object.assign({ Authorization: 'Bearer ' + key, 'Content-Type': 'application/x-www-form-urlencoded' }, idem ? { 'Idempotency-Key': idem } : {}), body: params ? new URLSearchParams(params).toString() : undefined, signal: AbortSignal.timeout(15000) }); j = await r.json().catch(() => ({})); }
   catch (e) { throw new HttpError(502, 'The payment service could not be reached. Try again in a moment.'); }
+  if (r.status === 403 && /permission/i.test(String((j.error && j.error.message) || ''))) throw Object.assign(new HttpError(502, `Your Stripe key is missing a permission${(/'?(rak_[a-z_]+)'?/.exec(j.error.message) || [])[1] ? ` (${/(rak_[a-z_]+)/.exec(j.error.message)[1]})` : ''}. In Stripe, open API keys, press the three dots beside the key, choose Edit key, and add it. Or make a new key with "Full access (except sensitive permissions)".`), { refused: true, reason: 'key_permission' });
   if (!r.ok) throw Object.assign(new HttpError(502, 'The payment service refused the request: ' + String((j.error && j.error.message) || r.status).slice(0, 200)), { refused: true, reason: String((j.error && (j.error.decline_code || j.error.code || j.error.message)) || r.status).slice(0, 120) });
   return j;
 }
@@ -676,7 +714,7 @@ async function runAutopay(api, studioId) {
     if (!row) { api.call('(p => { if (p && p.autopay) p.autopay.on = false; })(proj(a))', d.projectId); continue; }
     try {
       const pi = await stripeReq(api.cfg.stripeKey, 'POST', '/v1/payment_intents', { amount: String(d.amount), currency: d.currency, customer: row.customer, payment_method: row.pm, off_session: 'true', confirm: 'true', description: d.label.slice(0, 240), 'metadata[studio_id]': studioId, 'metadata[invoice_id]': d.invoiceId, 'metadata[part_id]': d.partId, 'metadata[autopay]': '1' }, `autopay-${d.partId}-${d.attempt}`);
-      if (pi.status === 'succeeded') api.call('markPaid(a.d.invoiceId, a.d.partId, a.d.amount, "Autopay, " + a.d.card, a.ref)', { d, ref: pi.id });
+      if (pi.status === 'succeeded') { api.call('markPaid(a.d.invoiceId, a.d.partId, a.d.amount, "Autopay, " + a.d.card, a.ref)', { d, ref: pi.id }); api.call('autoLog(proj(a.projectId), "Charged " + money(a.amount / 100) + " to their saved card", "They turned on automatic payments and it was due", "money")', d); }
       else if (pi.status === 'processing') api.call('autopayResult(a, "unknown")', d);
       else api.call('autopayResult(a.d, "failed", a.why)', { d, why: 'the bank asked for extra verification' });
     } catch (e) { api.call('autopayResult(a.d, a.o, a.why)', { d, o: e.refused ? 'failed' : 'unknown', why: e.reason || '' }); }
@@ -718,7 +756,7 @@ async function pullHostCalendars(studioId, cfg, onlyId) {
   await withStudio(studioId, null, api => api.call('setHostExternal(a)', { id, list: list || [], keep: !list, on: true, note }));
 }
 async function pullCalendar(studioId) {
-  const cfg = await studioCfg(studioId); await pullHostCalendars(studioId, cfg).catch(() => { }); if (cfg.composio) await zoomSync(studioId, cfg).catch(() => { }); if (!cfg.icsIn) return;
+  const cfg = await studioCfg(studioId); await pullHostCalendars(studioId, cfg).catch(() => { }); if (cfg.composio) { await zoomSync(studioId, cfg).catch(() => { }); await gcalSync(studioId, cfg, true, true).catch(() => { }); } if (!cfg.icsIn) return;
   let note = '';
   try {
     const url = await checkHookUrl(cfg.icsIn.replace(/^webcal:/i, 'https:')), r = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'WeddingStudioCRM/1.0' } });
@@ -801,6 +839,19 @@ app.post('/api/in/sendblue/:studio/:key', limit('sbin', 240, 6e4), raw({ limit: 
   await withStudio(sid, baseUrl(req), api => api.call('inboundText(a)', { from: String(j.number || j.from_number || ''), body: String(j.content || ''), sid: String(j.message_handle || ''), media, sb: true }));
   res.json({ ok: true });
 }));
+/* A form the owner already has on their website (Wix, WordPress, Typeform and so on), sent on by the tool that built it. The address carries a
+   long secret, made when the owner asks for it. What arrives is read as text and never run, and it can only add a lead. */
+app.post('/api/in/form/:studio/:key', limit('formin', 60, 6e4), raw({ limit: 2e5 }), wrap(async (req, res) => {
+  const sid = String(req.params.studio || ''), cfg = /^s[a-f0-9]{14}$/.test(sid) ? await studioCfg(sid).catch(() => null) : null; if (!cfg || !cfg.formHook) throw new HttpError(404, 'Not connected.');
+  const given = Buffer.from(String(req.params.key || '')), want = Buffer.from(cfg.formHook); if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) throw new HttpError(403, 'Wrong address.');
+  const type = String(req.get('content-type') || ''), text = req.body.toString('utf8'); let j = null;
+  if (/multipart\/form-data/i.test(type)) { try { const f = await new Response(req.body, { headers: { 'content-type': type } }).formData(); j = {}; for (const [k, v] of f.entries()) if (typeof v === 'string') j[k] = v; } catch (e) { j = null; } }
+  else if (/^\s*[\[{]/.test(text)) { try { j = JSON.parse(text); } catch (e) { j = null; } } else { j = {}; for (const [k, v] of new URLSearchParams(text)) j[k] = j[k] ? j[k] + ', ' + v : v; }
+  if (!j || typeof j !== 'object' || !Object.keys(j).length) throw new HttpError(400, 'That request could not be read.');
+  if (typeof j.rawRequest === 'string') { try { j = Object.assign({}, JSON.parse(j.rawRequest)); } catch (e) { /* use the plain fields */ } }   // Jotform puts its answers in one field
+  const mid = ['event_id', 'eventId', 'submissionID', 'submissionId', 'submission_id', 'entry_id'].map(k => j[k]).find(x => typeof x === 'string' || typeof x === 'number') || '';
+  const r = (await withStudio(sid, baseUrl(req), api => api.call('formIn(a)', { j, mid: String(mid) }))).out || {}; res.json({ ok: true, saved: !r.error });
+}));
 // An Instagram message passed on by the studio's ManyChat ("External Request" step). The address itself carries a long secret made when ManyChat was connected.
 app.post('/api/in/manychat/:studio/:key', limit('mcin', 240, 6e4), raw({ limit: 6e4 }), wrap(async (req, res) => {
   const sid = String(req.params.studio || ''), cfg = /^s[a-f0-9]{14}$/.test(sid) ? await studioCfg(sid).catch(() => null) : null; if (!cfg || !cfg.manychat) throw new HttpError(404, 'Not connected.');
@@ -850,7 +901,7 @@ async function accessOf(req) {
 }
 // A role limited to its own leads: who is asking, for the engine's seeFor.
 const seeOf = (req, acc) => (acc && acc.own ? { id: req.user.id, email: req.user.email, role: req.user.role } : null);
-const SEE_LISTS = ['projects', 'contacts', 'invoices', 'contracts', 'proposals', 'formSends', 'runs', 'messages', 'texts', 'time', 'expenses', 'orders', 'tasks', 'appts', 'agreements'];
+const SEE_LISTS = ['projects', 'contacts', 'invoices', 'contracts', 'proposals', 'formSends', 'runs', 'messages', 'texts', 'time', 'expenses', 'orders', 'tasks', 'appts', 'agreements', 'autolog'];
 // Stops a request about one lead when the login's role does not let it see that lead.
 async function seeGate(req, projectId, goneOk) {
   const acc = await accessOf(req); if (!acc || !acc.own) return; const pid = String(projectId || '').slice(0, 60);
@@ -858,12 +909,20 @@ async function seeGate(req, projectId, goneOk) {
 }
 // The leads such a login may see, as a set of ids; null for everyone else.
 async function seeSet(req) { const acc = await accessOf(req); if (!acc || !acc.own) return null; const r = await withStudio(req.user.studio_id, null, api => api.call('seeIds(a)', seeOf(req, acc))); return new Set((r.out && r.out.ids) || []); }
-const hidden = acc => (acc ? [].concat(acc.pages.includes('money') ? [] : MONEY_LISTS, acc.pages.includes('messages') ? [] : MAIL_LISTS, acc.pages.includes('hub') ? [] : ['hub']) : []);
+const hidden = acc => (acc ? [].concat(acc.pages.includes('money') ? [] : MONEY_LISTS, acc.pages.includes('messages') ? [] : MAIL_LISTS, acc.pages.includes('hub') ? [] : ['hub'], acc.pages.includes('money') && acc.pages.includes('messages') ? [] : ['autolog']) : []);   // the log names payments and emails, so it needs both
 const limitDocs = (docs, acc) => { for (const k of hidden(acc)) if (docs[k]) docs[k] = { j: '[]', ver: docs[k].ver }; return docs; };
 function limitPatch(patch, req, acc) {
   if (!patch) return patch; if (patch.settings && typeof patch.settings === 'object') { if (req.user.role === 'owner') delete patch.settings.lockRoles; else patch.settings.lockRoles = true; }   // only the owner changes roles
   if (acc) { for (const k of hidden(acc)) delete patch[k]; if (!acc.pages.includes('setup')) for (const k of SETUP_LISTS) delete patch[k]; }
   return patch;
+}
+// The same limits for a list sent whole. The browser sends settings record by record (as a patch), never whole, so a whole
+// copy of the settings is taken from the owner only: it would otherwise carry the roles past lockRoles above.
+function limitWhole(docs, req, acc) {
+  if (!docs || typeof docs !== 'object') return docs;
+  if (req.user.role !== 'owner') delete docs.settings;
+  if (acc) { for (const k of hidden(acc)) delete docs[k]; if (!acc.pages.includes('setup')) for (const k of SETUP_LISTS) delete docs[k]; }
+  return docs;
 }
 const staff = (req, res, next) => (req.user.role === 'crew' ? res.status(403).json({ error: 'Your login can only see your assigned projects.' }) : next());
 const owner = (req, res, next) => (req.user.role === 'owner' ? next() : res.status(403).json({ error: 'Only the account owner can change this.' }));
@@ -973,7 +1032,38 @@ app.post('/api/login', sameSite, limit('login', 30, 9e5), wrap(async (req, res) 
   }
   await q('delete from attempts where key=$1', [keys[0]]); await signedIn(req, res, u.id); res.json({ ok: true });
 }));
-/* A forgotten password. The owner proves the CRM is theirs by adding a secret named RESET_CODE to this Worker in Cloudflare
+/* A forgotten password, the usual way: a link sent to the login's own email address, through the studio's connected email.
+   The answer is the same whether or not the address has a login here, and the work happens after it is given, so nobody can use this
+   to find out who has one. A link works once, for 30 minutes, and only its fingerprint is saved. It changes the password and signs
+   every device out. It does not sign anyone in and does not touch 2-step sign-in: that code is still asked for afterwards. */
+const RESET_MIN = 30, RESET_PER_HOUR = 3;
+const mailSomewhere = async () => !!VARS.RESEND_API_KEY || !!(await q("select 1 as x from secrets where key in ('gmail_pass','resend_key','outlook_acct') limit 1"))[0];
+async function sendResetLink(email, base) {
+  const [u] = await q('select id, studio_id from users where email=$1', [email]); if (!u) return;
+  const now = Date.now(), [c] = await q('select count(*) as n from password_resets where user_id=$1 and created_at > $2', [u.id, new Date(now - 36e5).toISOString()]); if (Number(c.n) >= RESET_PER_HOUR) return;
+  const studios = await q('select s.id, s.name from memberships m join studios s on s.id = m.studio_id where m.user_id=$1 order by (s.id = $2) desc, s.created_at limit 5', [u.id, u.studio_id || '']);
+  for (const st of studios) {
+    const cfg = await studioCfg(st.id); if (!cfg.email) continue;
+    const token = rid(32); await q('insert into password_resets(id, user_id, created_at, expires_at) values($1,$2,$3,$4)', [sha(token), u.id, new Date(now).toISOString(), new Date(now + RESET_MIN * 6e4).toISOString()]);
+    const r = await sendOne(cfg, { name: st.name, email: '' }, { to: email, subject: 'Reset your Elevate password', body: `Someone asked to reset the password for this email address on Elevate.\n\nChoose a new password here:\n${base}/login#reset=${token}\n\nThe link works once, for ${RESET_MIN} minutes.\n\nIf this was not you, ignore this email. Your password has not changed.` });
+    if (r.status === 'sent') return; console.error('reset email', r.error); await q('delete from password_resets where id=$1', [sha(token)]);
+  }
+}
+app.post('/api/forgot', sameSite, limit('forgot', 8, 9e5), wrap(async (req, res) => {
+  const email = String((req.body || {}).email || '').trim().toLowerCase().slice(0, 200); if (!isEmail(email)) throw new HttpError(400, 'Type the email you log in with.');
+  const mail = await mailSomewhere(); if (mail) bg(sendResetLink(email, baseUrl(req)).catch(e => console.error('reset email', e.message)));
+  res.json({ ok: true, mail });   // mail: whether this Elevate can send email at all. Nothing about the address.
+}));
+app.post('/api/forgot/set', sameSite, limit('forgotset', 20, 9e5), wrap(async (req, res) => {
+  const b = req.body || {}, pw = String(b.password || ''), id = sha(String(b.token || '').slice(0, 200)), now = new Date().toISOString(); if (pw.length < 10 || pw.length > 200) throw new HttpError(400, 'Choose a new password of at least 10 characters.');
+  const pass = await hashPass(pw), [r] = await q('delete from password_resets where id=$1 and expires_at > $2 returning user_id', [id, now]);   // taken out as it is used, so it can only be used once
+  const [u] = r ? await q('select id, email, totp_on from users where id=$1', [r.user_id]) : []; if (!u) throw new HttpError(400, 'This link has been used or is too old. Ask for a new one.');
+  await q('update users set pass=$1 where id=$2', [pass, u.id]);
+  for (const t of ['sessions', 'push_subs', 'oauth_tokens', 'password_resets', 'pending_login']) await q(`delete from ${t} where user_id=$1`, [u.id]);
+  await q('delete from attempts where key like $1 or key like $2', ['e:' + u.email + '%', 'p:' + u.email + '|%']);
+  res.json({ ok: true, twoStep: !!u.totp_on });
+}));
+/* The backup way, for when no email is connected or the owner lost their 2-step phone too. The owner proves the CRM is theirs by adding a secret named RESET_CODE to this Worker in Cloudflare
    (12 characters or more, made up on the spot), then types it on the login page with a new password. Until that secret exists
    this address does nothing. It does what scripts/reset-password.mjs does: new password, 2-step sign-in off, signed out
    everywhere. Each code works once, and wrong tries are counted like wrong passwords. */
@@ -987,7 +1077,7 @@ app.post('/api/reset', sameSite, limit('reset', 20, 9e5), wrap(async (req, res) 
   const given = Buffer.from(sha(String(b.code || ''))), good = crypto.timingSafeEqual(given, Buffer.from(sha(want))), [u] = await q('select id from users where email=$1', [email]);
   if (!good || !u) { await attStrike(keys); throw new HttpError(401, 'That email and reset code do not match.'); }
   await q("update users set pass=$1, totp='', totp_on=0, totp_step=0, recovery='' where id=$2", [await hashPass(pw), u.id]);
-  for (const t of ['sessions', 'push_subs', 'oauth_tokens']) await q(`delete from ${t} where user_id=$1`, [u.id]);
+  for (const t of ['sessions', 'push_subs', 'oauth_tokens', 'password_resets']) await q(`delete from ${t} where user_id=$1`, [u.id]);
   await q('delete from attempts where key like $1 or key like $2', ['e:' + email + '%', 'p:' + email + '|%']);
   await q('insert into attempts(key, n, reset_at) values($1, 1, $2) on conflict (key) do nothing', [used, '9999-12-31T00:00:00.000Z']);
   res.json({ ok: true });
@@ -1015,12 +1105,12 @@ async function mePayload(req, cfgHave, have) {
   const asks = [['select id, slug, name from studios where id=$1', [sid]], ['select s.id, s.name, s.slug, m.role from memberships m join studios s on s.id = m.studio_id where m.user_id=$1 order by s.created_at', [req.user.id]], [SECRETS_SQL, [sid]], ['select u.id, u.email, u.name, m.role from memberships m join users u on u.id = m.user_id where m.studio_id=$1 order by u.created_at', [sid]]];
   if (isOwner) asks.push(['select id, url, created_at from hooks where studio_id=$1 order by created_at', [sid]], ['select hash, label, hint, created_at from api_keys where studio_id=$1 order by created_at', [sid]], ['select event, url, status, at from hook_log where studio_id=$1 order by id desc limit 8', [sid]]);
   const [[studio], brands, secretRows, team, hooks, keys, hookLog] = have || await qAll(asks), cfg = cfgHave || await studioCfg(sid, secretRows);
-  const me = { studio, user: { id: req.user.id, email: req.user.email, name: req.user.name, role: req.user.role, access: await accessOf(req), twoStep: !!req.user.totp_on }, base: baseUrl(req), brands, config: Object.assign(pubCfg(cfg), { twilioWa: cfg.twilioWa, outlook: cfg.outlook, outlookAddr: cfg.outlookAddr, metaAds: !!cfg.metaAds, manychat: cfg.manychat, manychatIn: cfg.manychat && req.user.role === 'owner' ? baseUrl(req) + '/api/in/manychat/' + sid + '/' + cfg.manychatHook : '', twilio: cfg.twilio, twilioFrom: cfg.twilioFrom, twilioIn: cfg.twilio ? baseUrl(req) + '/api/in/twilio/' + sid : '', registrar: cfg.registrar, sendblue: cfg.sendblue, sendblueFrom: cfg.sendblueFrom, sendblueIn: cfg.sendblue && cfg.sendblueHook && req.user.role === 'owner' ? baseUrl(req) + '/api/in/sendblue/' + sid + '/' + cfg.sendblueHook : '', composio: cfg.composio, composioEvents: !!cfg.composioWh, composioZoom: !!cfg.composioZoom, meta: cfg.meta, metaPixel: cfg.metaPixel, gmail: cfg.gmail, gmailUser: cfg.gmailUser, mailNote: cfg.mailNote, mailAt: cfg.mailAt, fromEmail: cfg.fromEmail, stripeWebhook: !!cfg.stripeWh, paypalSandbox: cfg.paypalSandbox, squareSandbox: cfg.squareSandbox, calendly: cfg.calendly, ai: cfg.ai, aiProvider: cfg.aiProvider, aiModel: cfg.aiModel }), hooks: [], keys: [], hookLog: [], team: [], calendar: null };
+  const me = { studio, user: { id: req.user.id, email: req.user.email, name: req.user.name, role: req.user.role, access: await accessOf(req), twoStep: !!req.user.totp_on }, base: baseUrl(req), brands, config: Object.assign(pubCfg(cfg), { twilioWa: cfg.twilioWa, outlook: cfg.outlook, outlookAddr: cfg.outlookAddr, metaAds: !!cfg.metaAds, manychat: cfg.manychat, formIn: cfg.formHook && req.user.role === 'owner' ? baseUrl(req) + '/api/in/form/' + sid + '/' + cfg.formHook : '', manychatIn: cfg.manychat && req.user.role === 'owner' ? baseUrl(req) + '/api/in/manychat/' + sid + '/' + cfg.manychatHook : '', twilio: cfg.twilio, twilioFrom: cfg.twilioFrom, twilioIn: cfg.twilio ? baseUrl(req) + '/api/in/twilio/' + sid : '', registrar: cfg.registrar, sendblue: cfg.sendblue, sendblueFrom: cfg.sendblueFrom, sendblueIn: cfg.sendblue && cfg.sendblueHook && req.user.role === 'owner' ? baseUrl(req) + '/api/in/sendblue/' + sid + '/' + cfg.sendblueHook : '', composio: cfg.composio, composioEvents: !!cfg.composioWh, composioZoom: !!cfg.composioZoom, meta: cfg.meta, metaPixel: cfg.metaPixel, gmail: cfg.gmail, gmailUser: cfg.gmailUser, mailNote: cfg.mailNote, mailAt: cfg.mailAt, fromEmail: cfg.fromEmail, stripeWebhook: !!cfg.stripeWh, paypalSandbox: cfg.paypalSandbox, squareSandbox: cfg.squareSandbox, calendly: cfg.calendly, ai: cfg.ai, aiProvider: cfg.aiProvider, aiModel: cfg.aiModel }), hooks: [], keys: [], hookLog: [], team: [], calendar: null };
   me.version = VERSION;
   // Names only, for everyone: a lead's owner and the person a task is for are picked from this list. Addresses and roles stay with the owner.
   me.people = (team || []).map(u => ({ id: u.id, name: u.name || String(u.email || '').split('@')[0], owner: u.role === 'owner' }));
   if (!isOwner) return me;
-  me.update = await updateFor(); me.git = { copy: GIT.copy, on: GIT.on };
+  me.update = await updateFor(); me.git = { copy: GIT.copy, on: GIT.on, ci: GIT.ci };
   if (!cfg.feedToken) { cfg.feedToken = rid(24); await putSecret(sid, 'feed_token', cfg.feedToken); }
   me.calendar = { feedUrl: `${me.base}/cal/${sid}/${cfg.feedToken}.ics`, connected: !!cfg.icsIn, lastSync: cfg.icsAt, note: cfg.icsNote };
   me.hooks = hooks; me.keys = keys.map(k => ({ id: k.hash.slice(0, 16), label: k.label, hint: k.hint, created_at: k.created_at })); me.hookLog = hookLog; me.team = team;
@@ -1068,7 +1158,7 @@ app.get('/api/state', wrap(async (req, res, next) => { const all = await openFas
 // "Has anything changed?" Version numbers only. A browser with nothing to save asks this instead of loading the whole studio.
 app.get('/api/vers', auth, staff, wrap(async (req, res) => { const vers = {}; for (const r of await q('select key, ver from docs where studio_id=$1', [req.user.studio_id])) if (r.key.indexOf('#') < 0 && KEYS.includes(r.key)) vers[r.key] = r.ver; res.json({ vers }); }));
 app.post('/api/sync', auth, staff, sameSite, wrap(async (req, res) => {
-  const b = req.body || {}, acc = await accessOf(req), see = seeOf(req, acc); if (b.patch && typeof b.patch === 'object') limitPatch(b.patch, req, acc);
+  const b = req.body || {}, acc = await accessOf(req), see = seeOf(req, acc); if (b.patch && typeof b.patch === 'object') limitPatch(b.patch, req, acc); limitWhole(b.docs, req, acc);
   if (see && b.docs && typeof b.docs === 'object') for (const k of SEE_LISTS) delete b.docs[k];   // a login that holds part of a list never replaces the whole list
   const evs = (Array.isArray(b.events) ? b.events : []).slice(0, 60).filter(e => e && typeof e.type === 'string').map(e => ({ type: e.type.slice(0, 60), projectId: String(e.projectId || '').slice(0, 40), at: String(e.at || new Date().toISOString()).slice(0, 40), data: e.data && typeof e.data === 'object' ? e.data : {} }));
   const r = await withStudio(req.user.studio_id, baseUrl(req), api => { api.extraEvents = evs; if (see) { const mine = api.call('seeIds(a)', see); if (mine) api.extraEvents = evs.filter(e => !e.projectId || mine.ids.includes(e.projectId)); } try { api.call('(ensureTokens(mkToken), tick(), true)'); } catch (e) { console.error('tick failed for', req.user.studio_id, e.message); } }, { vers: b.vers && typeof b.vers === 'object' ? b.vers : {}, docs: b.docs && typeof b.docs === 'object' ? b.docs : {}, patch: b.patch && typeof b.patch === 'object' ? b.patch : null }, { autopay: true, see });
@@ -1126,7 +1216,7 @@ app.post('/api/secrets', auth, owner, sameSite, wrap(async (req, res) => {
   for (const k of ['paypal_sandbox', 'square_sandbox']) if (typeof b[k] === 'boolean') await put(k, b[k] ? '1' : '');
   if (typeof b.ics_in === 'string') {
     const v = b.ics_in.trim(); if (v) await checkHookUrl(v.replace(/^webcal:/i, 'https:'));
-    await put('ics_in', v); if (v) await pullCalendar(sid); else { await put('ics_at', ''); await put('ics_note', ''); await withStudio(sid, baseUrl(req), api => api.call('setExternal([])')); }
+    const was = await studioCfg(sid); await put('ics_in', v); if (v) { await pullCalendar(sid); const now = await studioCfg(sid); if (/^Could not/.test(now.icsNote)) { await put('ics_in', was.icsIn); await put('ics_at', was.icsAt); await put('ics_note', was.icsNote); throw new HttpError(400, /google\.com\/.*\/public\//i.test(v) ? 'That is the public address, and Google keeps it closed unless your whole calendar is open to everyone. Press Connect Google Calendar instead. You sign in, and there is no address to find.' : 'Elevate could not read that calendar, so it was not saved. Copy its private address again. For Google, press Connect Google Calendar instead.'); } } else { await put('ics_at', ''); await put('ics_note', ''); await withStudio(sid, baseUrl(req), api => api.call('setExternal([])')); }
   }
   res.json(await mePayload(req));
 }));
@@ -1191,6 +1281,9 @@ app.post('/api/switch', auth, sameSite, wrap(async (req, res) => {
   const id = String((req.body || {}).studio || ''); if (!(await q('select 1 from memberships where user_id=$1 and studio_id=$2', [req.user.id, id])).length) throw new HttpError(403, 'You do not have access to that business.');
   await q('update sessions set studio_id=$1 where id=$2', [id, req.user.session_id]); res.json({ ok: true });
 }));
+/* An invite link sets a password, and one password opens every business its person belongs to. So a link may only be made, or
+   used, for someone whose businesses all belong to the owner who invited them. Anyone else keeps the password they have. */
+const elsewhere = async (userId, studioId) => (await q("select 1 as x from memberships m where m.user_id=$1 and m.studio_id <> $2 and not exists (select 1 from memberships a join memberships b on b.user_id = a.user_id where a.studio_id=$2 and a.role='owner' and b.studio_id = m.studio_id and b.role='owner') limit 1", [userId, studioId])).length > 0;
 // A new person gets an invite link and chooses their own password. The owner never sees or sets it.
 async function makeInvite(req, userId) {
   const code = rid(32); await q('delete from invites where user_id=$1 and studio_id=$2', [userId, req.user.studio_id]);
@@ -1215,6 +1308,7 @@ app.post('/api/team', auth, owner, sameSite, limit('team', 30, 36e5), wrap(async
 // A fresh invite link for someone already on the team: for a lost invite or a forgotten password.
 app.post('/api/team/:id/invite', auth, owner, sameSite, limit('team', 30, 36e5), wrap(async (req, res) => {
   const [m] = await q("select u.id, u.email, u.name from memberships m join users u on u.id = m.user_id where m.user_id=$1 and m.studio_id=$2 and m.role <> 'owner'", [req.params.id, req.user.studio_id]); if (!m) throw new HttpError(404, 'That login was not found.');
+  if (await elsewhere(m.id, req.user.studio_id)) throw new HttpError(403, 'This person also has a login with another business here, so they sign in with the password they already have.');
   const inviteLink = await makeInvite(req, m.id); res.json(Object.assign(await mePayload(req), { inviteLink, emailed: await mailInvite(req, m.email, m.name, inviteLink), invited: m.email }));
 }));
 app.post('/api/team/:id/role', auth, owner, sameSite, wrap(async (req, res) => {
@@ -1224,18 +1318,35 @@ app.post('/api/team/:id/role', auth, owner, sameSite, wrap(async (req, res) => {
 app.get('/join', page('join.html'));
 /* ---------- Twilio: the owner pastes the three values from their Twilio account ---------- */
 /* ---------- "Match my website": the studio's own site is read once, when the owner asks, and nothing about clients is sent to it ---------- */
+// Some hosts refuse a reader they do not know. It says plainly who it is, asks once more in the shorter form some of them accept, and takes no for an answer.
+const READER = ['Mozilla/5.0 (compatible; ElevateCRM/1.0; +https://github.com/peytonbh716/elevate-studio)', 'ElevateCRM/1.0 (+https://github.com/peytonbh716/elevate-studio)'];
 async function readPage(raw, max) {
-  let url = await checkHookUrl(raw);
-  for (let hop = 0; hop < 4; hop++) {
-    const r = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ElevateCRM brand match)', Accept: 'text/html,text/css,*/*' } });
-    if (r.status >= 300 && r.status < 400 && r.headers.get('location')) { url = await checkHookUrl(new URL(r.headers.get('location'), url).toString()); continue; }   // every hop is checked again, so a site cannot point this at a private address
+  const safe = u => (VARS.ALLOW_PRIVATE_HOOKS === '1' ? u : String(u).replace(/^http:/i, 'https:'));   // an address typed (or sent on) without the s
+  let url = await checkHookUrl(safe(raw));
+  for (let hop = 0; hop < 5; hop++) {
+    const ask = ua => fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(12000), headers: { 'User-Agent': ua, Accept: 'text/html,application/xhtml+xml,text/css,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9' } });
+    let r = await ask(READER[0]); if ([401, 403, 406, 429].includes(r.status)) r = await ask(READER[1]);
+    if (r.status >= 300 && r.status < 400 && r.headers.get('location')) { url = await checkHookUrl(safe(new URL(r.headers.get('location'), url).toString())); continue; }   // every hop is checked again, so a site cannot point this at a private address
     if (!r.ok) throw new Error('HTTP ' + r.status); return { url, text: (await r.text()).slice(0, max) };
   }
   throw new Error('too many redirects');
 }
+/* "Set up from my website": the same reader, a few more pages, and only facts written on them. Saves nothing: the owner ticks what to keep. */
+app.post('/api/brand/setup', auth, staff, sameSite, limit('brandsetup', 90, 36e5), wrap(async (req, res) => {
+  const acc = await accessOf(req), b = req.body || {}; if (acc && !acc.pages.includes('setup')) throw new HttpError(403, 'Your login cannot change packages or forms.');
+  // A price list the owner pasted, or the words of a PDF read in their browser. The file itself never comes here.
+  if (b.text || b.lines) { const lines = b.lines ? cleanLines(b.lines) : textLines(b.text); if (!lines.length) throw new HttpError(400, 'There were no words to read.'); return res.json(Object.assign(siteFacts([{ url: 'Your price list', text: '', lines }]), { read: ['Your price list'], more: [], brand: null })); }
+  let raw = String(b.url || '').trim().slice(0, 300); if (!raw) throw new HttpError(400, 'Type your website address.'); if (!/^https?:\/\//i.test(raw)) raw = 'https://' + raw;
+  let home; try { home = await readPage(raw, 4e6); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(400, /HTTP 40[13]|HTTP 429/.test(e.message) ? 'That website turned Elevate away. Paste your price list or upload a PDF instead.' : /HTTP 404/.test(e.message) ? 'There is no page at that address. Check it and try again.' : 'That website could not be read. Check the address and try again.'); }
+  const slim = p => ({ url: p.url, text: slimPage(p.text).slice(0, 9e5) }), first = slim(home), more = sitePages(first.text, home.url), brand = () => { try { return brandFrom(home.text.slice(0, 4e5), '', home.url); } catch (e) { return null; } };
+  // The browser asks for one page at a time, so a large website never makes one long request.
+  if (b.one) return res.json(Object.assign(siteFacts([first]), { read: [first.url], more, brand: b.brand ? brand() : null }));
+  const rest = await Promise.all(more.map(u => readPage(u, 4e6).then(slim).catch(() => null))), pages = [first].concat(rest.filter(Boolean));
+  res.json(Object.assign(siteFacts(pages), { read: pages.map(p => p.url), more: [], brand: brand() }));
+}));
 app.post('/api/brand/match', auth, staff, sameSite, limit('brand', 20, 36e5), wrap(async (req, res) => {
   let raw = String((req.body || {}).url || '').trim().slice(0, 300); if (!raw) throw new HttpError(400, 'Type your website address.'); if (!/^https?:\/\//i.test(raw)) raw = 'https://' + raw;
-  let page; try { page = await readPage(raw, 4e5); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(400, 'That website could not be read. Check the address and try again.'); }
+  let page; try { page = await readPage(raw, 4e5); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(400, /HTTP (40[136]|429|503)/.test(e.message) ? 'Your website\'s host does not let other programs read it. Nothing is wrong with your address.' : /HTTP 404/.test(e.message) ? 'There is no page at that address. Check it and try again.' : 'That website could not be read. Check the address and try again.'); }
   const sheets = []; const re = /<link\b[^>]{0,400}>/gi; let m; while ((m = re.exec(page.text)) && sheets.length < 3) { if (/rel=["']?stylesheet/i.test(m[0]) && !/fonts\.googleapis/i.test(m[0])) { const h = /href=["']([^"']+)["']/i.exec(m[0]); if (h) try { sheets.push(new URL(h[1].replace(/&amp;/g, '&'), page.url).toString()); } catch (e) { /* not an address */ } } }
   let css = ''; for (const u of sheets) { if (css.length > 3e5) break; try { css += '\n' + (await readPage(u, 2e5)).text; } catch (e) { /* that style sheet could not be read: carry on with the rest */ } }
   const out = brandFrom(page.text, css, page.url); if (!out.colors) throw new HttpError(400, 'No colors could be read from that website. It may draw itself after loading, which this cannot see.');
@@ -1258,12 +1369,21 @@ async function zoomMake(sid, cfg, host, plan) {
   const m = zoomFind(await zoomCall(cfg, zoomUserFor(sid, host), 'ZOOM_CREATE_A_MEETING', zoomBody(plan))); if (!m || !/^https:\/\/[\w.-]*zoom\.(us|com)\//i.test(m.join_url)) throw new Error('Zoom did not send back a meeting link.');
   return { id: String(m.id || ''), url: String(m.join_url) };
 }
+/* Google Meet, the same way: each host signs in to their own Google account once, and a booking gets a Meet link of its own.
+   The link has no time on it, so a moved booking keeps it and a cancelled one needs nothing. */
+const meetFind = (d, n = 0) => { if (!d || typeof d !== 'object' || n > 5) return ''; for (const k of ['meetingUri', 'meeting_uri', 'hangoutLink']) if (/^https:\/\/meet\.google\.com\/[a-z0-9-]+$/i.test(d[k] || '')) return d[k]; for (const k of Object.keys(d)) { const x = meetFind(d[k], n + 1); if (x) return x; } return ''; };
+async function meetMake(sid, cfg, host) {
+  const r = await composioReq(cfg.composioKey, 'POST', '/tools/execute/GOOGLEMEET_CREATE_MEET', { user_id: zoomUserFor(sid, host), arguments: { access_type: 'OPEN' } });
+  if (!r.successful) throw new Error(/connected account|no connection|not connected/i.test(String(r.error)) ? 'This host has not connected Google Meet.' : 'Google Meet said no: ' + String(r.error || 'no reason given').slice(0, 90));
+  let d = r.data; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { d = {}; } } const url = meetFind(d); if (!url) throw new Error('Google Meet did not send back a link.'); return { url, id: '', meet: true };
+}
+const videoMake = (sid, cfg, host, plan) => (plan.meet ? meetMake(sid, cfg, host) : zoomMake(sid, cfg, host, plan)), videoName = plan => (plan.meet ? 'Google Meet' : 'Zoom');
 // Bookings made, cancelled or moved since their meeting was last touched: make, remove or re-time those meetings.
 async function zoomSync(studioId, cfg) {
   if (!cfg.composioKey) return; const todo = (await withStudio(studioId, null, api => api.call('zoomTodo()'))).out || []; if (!todo.length) return; const done = [];
   for (const t of todo) {
-    if (t.make) { if (!t.on) { done.push({ id: t.id, note: 'This host has not connected Zoom, so no meeting was made.' }); continue; }
-      try { const m = await zoomMake(studioId, cfg, t.host, t); done.push({ id: t.id, made: true, zoomId: m.id, url: m.url }); } catch (e) { done.push({ id: t.id, note: String(e.message || 'Zoom could not make the meeting.').slice(0, 150) }); }
+    if (t.make) { if (!t.on) { done.push({ id: t.id, note: `This host has not connected ${videoName(t)}, so no meeting was made.` }); continue; }
+      try { const m = await videoMake(studioId, cfg, t.host, t); done.push({ id: t.id, made: true, meet: !!m.meet, zoomId: m.id, url: m.url }); } catch (e) { done.push({ id: t.id, note: String(e.message || videoName(t) + ' could not make the meeting.').slice(0, 150) }); }
       continue; }
     if (!/^\d{6,20}$/.test(t.zoomId)) { done.push({ id: t.id, gone: t.gone }); continue; }
     try { if (t.gone) await zoomCall(cfg, zoomUserFor(studioId, t.host), 'ZOOM_DELETE_A_MEETING', { meeting_id: t.zoomId }); else await zoomCall(cfg, zoomUserFor(studioId, t.host), 'ZOOM_UPDATE_A_MEETING', Object.assign({ meeting_id: t.zoomId }, zoomBody(t))); done.push({ id: t.id, gone: t.gone }); }
@@ -1271,25 +1391,49 @@ async function zoomSync(studioId, cfg) {
   }
   if (done.length) await withStudio(studioId, null, api => api.call('zoomDone(a)', done));
 }
+/* Google Calendar both ways, through the same sign-in service. Runs every ten minutes, and right after someone books, moves or cancels. */
+async function gcalCall(cfg, user, tool, args) {
+  const r = await composioReq(cfg.composioKey, 'POST', '/tools/execute/' + tool, { user_id: user, arguments: args });
+  if (!r.successful) throw new Error(/connected account|no connection|not connected/i.test(String(r.error)) ? 'Google Calendar is not connected any more. Connect it again.' : 'Google Calendar said no: ' + String(r.error || 'no reason given').slice(0, 90));
+  let d = r.data; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { d = {}; } } return d || {};
+}
+const gcalFind = (d, ok, n = 0) => { if (!d || typeof d !== 'object' || n > 5) return null; if (ok(d)) return d; for (const k of Object.keys(d)) { const x = gcalFind(d[k], ok, n + 1); if (x) return x; } return null; };
+async function gcalSync(sid, cfg, pull, timer) {
+  if (!cfg.composioKey) return; const todo = (await withStudio(sid, null, api => Object.assign({ tz: api.zone.tz }, api.call('gcalTodo()')))).out; if (!todo || !todo.hosts.length) return; const done = [], busy = [], fresh = [];
+  if (timer && todo.hosts.length > 3 && Math.floor(Date.now() / 6e5) % 2) pull = false;   // four hosts or more are read every 20 minutes, which keeps a studio inside the free plan of the sign-in service
+  for (const t of todo.list) { const u = zoomUserFor(sid, t.host);
+    if (t.gone) { try { await gcalCall(cfg, u, 'GOOGLECALENDAR_DELETE_EVENT', { calendar_id: 'primary', event_id: t.gone }); } catch (e) { if (!/not found|deleted|404|410/i.test(e.message)) continue; } done.push({ id: t.id, gone: true }); }   // a refused removal is tried again next time
+    if (!t.start) continue;
+    try { const d = await gcalCall(cfg, u, 'GOOGLECALENDAR_CREATE_EVENT', { calendar_id: 'primary', start_datetime: t.start, timezone: todo.tz || 'America/New_York', event_duration_hour: t.h, event_duration_minutes: t.m, summary: t.title, description: 'Booked in Elevate. Move or cancel it there.', location: t.where, create_meeting_room: false, send_updates: false }), e = gcalFind(d, x => typeof x.id === 'string' && (x.htmlLink || x.start || x.iCalUID)); if (e) { done.push({ id: t.id, made: e.id, stamp: t.stamp }); fresh.push(e.id); } else done.push({ id: t.id, skip: t.stamp }); }
+    catch (e) { busy.push({ host: t.host, note: String(e.message || 'Google Calendar did not answer.').slice(0, 150) }); if (/said no/.test(e.message)) done.push({ id: t.id, skip: t.stamp }); break; } }
+  if (pull) for (const h of todo.hosts.slice(0, 6)) {
+    try { const from = new Date(Date.now() - 864e5).toISOString().slice(0, 19) + 'Z', to = new Date(Date.now() + 120 * 864e5).toISOString().slice(0, 19) + 'Z', d = await gcalCall(cfg, zoomUserFor(sid, h), 'GOOGLECALENDAR_EVENTS_LIST', { calendarId: 'primary', timeMin: from, timeMax: to, singleEvents: true, orderBy: 'startTime', maxResults: 1000 }), box = gcalFind(d, x => Array.isArray(x.items) || Array.isArray(x.events)); if (!box) throw new Error('Google Calendar sent back something Elevate could not read.');
+      const list = (box.items || box.events).filter(e => e && e.start && e.end && e.status !== 'cancelled' && e.transparency !== 'transparent' && !(e.attendees || []).some(a => a.self && a.responseStatus === 'declined') && !fresh.includes(e.id)).map(e => (e.start.dateTime ? { id: e.id, start: e.start.dateTime, end: e.end.dateTime } : { id: e.id, day: true, start: e.start.date, end: e.end.date })).slice(0, 1000); busy.push({ host: h, list }); }
+    catch (e) { busy.push({ host: h, note: String(e.message || 'Google Calendar did not answer.').slice(0, 150) }); } }
+  if (done.length || busy.length) await withStudio(sid, null, api => api.call('gcalDone(a)', { done, busy }));
+}
 // Which hosts have a working Zoom sign-in right now. Asked of Composio, then kept with the studio's settings.
 async function zoomStatus(sid, cfg) {
-  const ids = ['me'].concat((await withStudio(sid, null, api => api.call('hostIds()'))).out || []), on = {};
-  await Promise.all(ids.map(async id => { try { const a = await composioReq(cfg.composioKey, 'GET', '/connected_accounts?limit=50&user_ids=' + encodeURIComponent(zoomUserFor(sid, id))); on[id] = (a.items || []).some(x => String(((x.toolkit || {}).slug) || '').toLowerCase() === 'zoom' && x.status === 'ACTIVE' && !x.is_disabled); } catch (e) { on[id] = null; } }));
-  await withStudio(sid, null, api => api.call('setHostZoom(a)', on)); return on;
+  const ids = ['me'].concat((await withStudio(sid, null, api => api.call('hostIds()'))).out || []), on = {}, meet = {}, gcal = {};
+  await Promise.all(ids.map(async id => { try { const a = await composioReq(cfg.composioKey, 'GET', '/connected_accounts?limit=50&user_ids=' + encodeURIComponent(zoomUserFor(sid, id))); const has = s => (a.items || []).some(x => String(((x.toolkit || {}).slug) || '').toLowerCase() === s && x.status === 'ACTIVE' && !x.is_disabled); on[id] = has('zoom'); meet[id] = has('googlemeet'); gcal[id] = has('googlecalendar'); } catch (e) { on[id] = null; meet[id] = null; gcal[id] = null; } }));
+  await withStudio(sid, null, api => api.call('setHostZoom(a.on, a.meet, a.gcal)', { on, meet, gcal })); return { on, meet, gcal };
 }
-app.get('/api/hosts/zoom', auth, owner, limit('cmp', 120, 6e4), wrap(async (req, res) => { const c = await studioCfg(req.user.studio_id); if (!c.composioKey) return res.json({ composio: false, on: {} }); res.json({ composio: true, on: await zoomStatus(req.user.studio_id, c) }); }));
-// A sign-in link for one host's Zoom. The owner opens it, or sends it to that host to open on their own computer.
+app.get('/api/hosts/zoom', auth, owner, limit('cmp', 120, 6e4), wrap(async (req, res) => { const c = await studioCfg(req.user.studio_id); if (!c.composioKey) return res.json({ composio: false, on: {}, meet: {} }); res.json(Object.assign({ composio: true }, await zoomStatus(req.user.studio_id, c))); }));
+const videoApp = req => ({ meet: 'googlemeet', gcal: 'googlecalendar' }[String(req.query.app || '')] || 'zoom');
+// Read and write the calendar now, instead of waiting for the next ten-minute round.
+app.post('/api/gcal/now', auth, owner, sameSite, limit('gcal', 20, 6e5), wrap(async (req, res) => { const c = await needComposio(req); await gcalSync(req.user.studio_id, c, true); res.json({ ok: true }); }));
+// A sign-in link for one host's Zoom or Google Meet. The owner opens it, or sends it to that host to open on their own computer.
 app.post('/api/hosts/:id/zoom', auth, owner, sameSite, limit('cmp', 120, 6e4), wrap(async (req, res) => {
   const c = await needComposio(req), id = String(req.params.id || ''), sid = req.user.studio_id; if (!hostIdOk(id)) throw new HttpError(400, 'Save the host first.');
   if (id !== 'me' && !((await withStudio(sid, null, api => api.call('hostIds()'))).out || []).includes(id)) throw new HttpError(400, 'Save the host first.');
-  let link; try { const s = await composioReq(c.composioKey, 'POST', '/tool_router/session', { user_id: zoomUserFor(sid, id) }); link = await composioReq(c.composioKey, 'POST', '/tool_router/session/' + encodeURIComponent(s.session_id || s.id) + '/link', { toolkit: 'zoom', callback_url: baseUrl(req) + '/connected' }); } catch (e) { throw composioSay(e); }
+  let link; try { const s = await composioReq(c.composioKey, 'POST', '/tool_router/session', { user_id: zoomUserFor(sid, id) }); link = await composioReq(c.composioKey, 'POST', '/tool_router/session/' + encodeURIComponent(s.session_id || s.id) + '/link', { toolkit: videoApp(req), callback_url: baseUrl(req) + '/connected' }); } catch (e) { throw composioSay(e); }
   const to = String(link.redirect_url || ''); let ok = false; try { const h = new URL(to); ok = (h.protocol === 'https:' && /(^|\.)composio\.dev$/.test(h.hostname)) || (!!VARS.COMPOSIO_API_URL && h.hostname === 'localhost'); } catch (e) { ok = false; }
-  if (!ok) throw new HttpError(400, 'Composio did not give a Zoom sign-in page. Try again in a moment.'); res.json({ to });
+  if (!ok) throw new HttpError(400, 'Composio did not give a sign-in page. Try again in a moment.'); res.json({ to });
 }));
 app.delete('/api/hosts/:id/zoom', auth, owner, sameSite, wrap(async (req, res) => {
-  const c = await needComposio(req), id = String(req.params.id || ''), sid = req.user.studio_id; if (!/^h[a-z0-9]{4,24}$/.test(id)) throw new HttpError(400, 'Your own Zoom is disconnected under Setup, Integrations, Composio.');
-  try { const a = await composioReq(c.composioKey, 'GET', '/connected_accounts?limit=50&user_ids=' + encodeURIComponent(zoomUserFor(sid, id))); for (const x of (a.items || [])) if (String(((x.toolkit || {}).slug) || '').toLowerCase() === 'zoom' && slugOk(String(x.id))) await composioReq(c.composioKey, 'DELETE', '/connected_accounts/' + x.id); } catch (e) { throw composioSay(e); }
-  res.json({ on: await zoomStatus(sid, c) });
+  const c = await needComposio(req), id = String(req.params.id || ''), sid = req.user.studio_id; if (!hostIdOk(id)) throw new HttpError(400, 'Save the host first.');
+  try { const a = await composioReq(c.composioKey, 'GET', '/connected_accounts?limit=50&user_ids=' + encodeURIComponent(zoomUserFor(sid, id))); for (const x of (a.items || [])) if (String(((x.toolkit || {}).slug) || '').toLowerCase() === videoApp(req) && slugOk(String(x.id))) await composioReq(c.composioKey, 'DELETE', '/connected_accounts/' + x.id); } catch (e) { throw composioSay(e); }
+  res.json(await zoomStatus(sid, c));
 }));
 app.get('/connected', page('connected.html'));   // where Zoom's sign-in ends: a page with no login, since a host may not have one
 /* A host's own calendar address. It is a secret (anyone holding it can read that calendar), so it is sealed with the other
@@ -1399,6 +1543,9 @@ app.post('/api/connect/manychat', auth, owner, sameSite, limit('connect', 30, 36
   const cfg = await studioCfg(sid); await putSecret(sid, 'manychat_key', key); if (!cfg.manychatHook) await putSecret(sid, 'manychat_hook', crypto.randomBytes(24).toString('hex')); res.json(await mePayload(req));
 }));
 app.delete('/api/connect/manychat', auth, owner, sameSite, wrap(async (req, res) => { for (const k of ['manychat_key', 'manychat_hook']) await putSecret(req.user.studio_id, k, ''); res.json(await mePayload(req)); }));
+// The private address for a form the owner already has (see /api/in/form above).
+app.post('/api/connect/form', auth, owner, sameSite, limit('connect', 30, 36e5), wrap(async (req, res) => { const sid = req.user.studio_id, cfg = await studioCfg(sid); if (!cfg.formHook || (req.body || {}).fresh) await putSecret(sid, 'form_hook', crypto.randomBytes(24).toString('hex')); res.json(await mePayload(req)); }));
+app.delete('/api/connect/form', auth, owner, sameSite, wrap(async (req, res) => { await putSecret(req.user.studio_id, 'form_hook', ''); res.json(await mePayload(req)); }));
 /* ---------- team hub: shared logins are kept sealed with the other secrets, never in the synced lists ---------- */
 const hubOk = async req => { const acc = await accessOf(req); if (acc && !acc.pages.includes('hub')) throw new HttpError(403, 'Your role does not include the team hub.'); };
 app.get('/api/hub/logins', auth, staff, wrap(async (req, res) => { await hubOk(req); const cfg = await studioCfg(req.user.studio_id); let list = []; try { list = JSON.parse(cfg.hubLogins || '[]'); } catch (e) { } res.json({ logins: list }); }));
@@ -1406,6 +1553,13 @@ app.post('/api/hub/logins', auth, staff, sameSite, wrap(async (req, res) => {
   if (!['owner', 'manager'].includes(req.user.role)) throw new HttpError(403, 'Only the owner or a manager can change shared logins.');
   const cut = (v, n) => String(v == null ? '' : v).slice(0, n).trim(), list = (Array.isArray((req.body || {}).logins) ? req.body.logins : []).slice(0, 40).map(x => ({ label: cut(x && x.label, 80), url: /^https:\/\/\S+$/.test(cut(x && x.url, 300)) ? cut(x.url, 300) : '', user: cut(x && x.user, 120), pass: cut(x && x.pass, 200), note: cut(x && x.note, 300) })).filter(x => x.label);
   await putSecret(req.user.studio_id, 'hub_logins', list.length ? JSON.stringify(list) : ''); res.json({ logins: list });
+}));
+// One copy of a campaign or sequence email, to whoever is logged in, to see how it looks.
+app.post('/api/list/test', auth, staff, sameSite, limit('testmail', 20, 36e5), wrap(async (req, res) => {
+  const acc = await accessOf(req); if (acc && !acc.pages.includes('messages')) throw new HttpError(403, 'Your login cannot send email.');
+  const b = req.body || {}, cfg = await studioCfg(req.user.studio_id), subject = String(b.subject || '').trim().slice(0, 300), text = String(b.body || '').slice(0, 20000); if (!cfg.email && !cfg.bulk) throw new HttpError(400, 'Connect your email first, under Setup, Settings.'); if (!subject || !text.trim()) throw new HttpError(400, 'Write a subject and a message first.');
+  const [s] = await q('select name from studios where id=$1', [req.user.studio_id]), first = String(req.user.name || '').trim().split(/\s+/)[0] || 'there', put = t => t.replace(/\{\{\s*first\s*\}\}/g, first).replace(/\{\{\s*name\s*\}\}/g, req.user.name || 'there');
+  const r = await sendOne(cfg.bulk || cfg, { name: s.name, email: '' }, { to: req.user.email, subject: '[Test] ' + put(subject), body: put(text) + '\n\n(Your business name, mailing address and an unsubscribe link go here.)' }); if (r.status !== 'sent') throw new HttpError(400, r.error || 'It could not be sent.'); res.json({ to: req.user.email });
 }));
 /* ---------- the email list's sign-up page and the unsubscribe link ---------- */
 app.get('/subscribe/:slug', page('subscribe.html')); app.get('/unsubscribe/:token', page('subscribe.html'));
@@ -1446,6 +1600,7 @@ app.post('/api/join', sameSite, limit('join', 30, 36e5), wrap(async (req, res) =
   const b = req.body || {}, code = String(b.t || ''); if (code.length < 20) throw new HttpError(400, 'This invite is not valid. Ask for a new one.');
   const [iv] = await q('select i.hash, i.user_id, i.studio_id, i.expires_at, u.email, u.name, s.name as studio from invites i join users u on u.id = i.user_id join studios s on s.id = i.studio_id where i.hash=$1', [sha(code)]);
   if (!iv || iv.expires_at < new Date().toISOString()) throw new HttpError(400, 'This invite has expired or was already used. Ask for a new one.');
+  if (await elsewhere(iv.user_id, iv.studio_id)) throw new HttpError(403, 'You already have a login here. Sign in with the password you already use.');
   if (b.check) return res.json({ email: iv.email, name: iv.name, studio: iv.studio });
   const pw = String(b.password || ''), name = String(b.name || '').trim().slice(0, 80); if (pw.length < 10 || pw.length > 200) throw new HttpError(400, 'Use a password of at least 10 characters.'); if (name.length < 2) throw new HttpError(400, 'Enter your name.');
   await q('update users set pass=$1, name=$2 where id=$3', [await hashPass(pw), name, iv.user_id]); await q('delete from invites where user_id=$1', [iv.user_id]); await q('delete from sessions where user_id=$1', [iv.user_id]);
@@ -1460,7 +1615,7 @@ app.post('/api/password', auth, sameSite, limit('pw', 10, 9e5), wrap(async (req,
   const b = req.body || {}, next = String(b.next || ''), [u] = await q('select pass from users where id=$1', [req.user.id]);
   if (!(await checkPass(String(b.current || ''), u.pass))) throw new HttpError(400, 'Your current password is not right.');
   if (next.length < 10 || next.length > 200) throw new HttpError(400, 'Use a new password of at least 10 characters.');
-  await q('update users set pass=$1 where id=$2', [await hashPass(next), req.user.id]); await q('delete from oauth_tokens where user_id=$1', [req.user.id]); await q('delete from sessions where user_id=$1 and id <> $2', [req.user.id, req.user.session_id]); await q('delete from push_subs where user_id=$1 and session_id <> $2', [req.user.id, req.user.session_id]); res.json({ ok: true });
+  await q('update users set pass=$1 where id=$2', [await hashPass(next), req.user.id]); await q('delete from password_resets where user_id=$1', [req.user.id]); await q('delete from oauth_tokens where user_id=$1', [req.user.id]); await q('delete from sessions where user_id=$1 and id <> $2', [req.user.id, req.user.session_id]); await q('delete from push_subs where user_id=$1 and session_id <> $2', [req.user.id, req.user.session_id]); res.json({ ok: true });
 }));
 /* ---------- each person's own sign-in security ---------- */
 const deviceOf = a => { const b = /Edg\//.test(a) ? 'Edge' : /OPR\//.test(a) ? 'Opera' : /Firefox\//.test(a) ? 'Firefox' : /Chrome\//.test(a) ? 'Chrome' : /Safari\//.test(a) ? 'Safari' : 'A browser', o = /iPhone/.test(a) ? 'iPhone' : /iPad/.test(a) ? 'iPad' : /Android/.test(a) ? 'Android' : /Windows/.test(a) ? 'Windows' : /Mac OS X|Macintosh/.test(a) ? 'Mac' : /Linux/.test(a) ? 'Linux' : ''; return o ? `${b} on ${o}` : b; };
@@ -1499,9 +1654,9 @@ const FILE_MAX = 10e6, FILE_CHUNK = 9e5, FILE_QUOTA = 400e6;
 const fileName = s => String(s || '').replace(/[\x00-\x1f"\\/<>:|?*]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
 const fileOut = r => ({ id: r.id, projectId: r.project_id, name: r.name, size: r.size, url: r.url || '', shared: !!r.shared, at: r.created_at });
 const filesOf = async (studio, project, sharedOnly) => (await q(`select id, project_id, name, size, url, shared, created_at from files where studio_id=$1 and project_id=$2${sharedOnly ? ' and shared=1' : ''} order by created_at desc`, [studio, project])).map(fileOut);
-async function sendFile(res, studio, id, project) {
+async function sendFile(res, studio, id, project, given) {
   const f = (await q('select id, project_id, name, url, shared from files where id=$1 and studio_id=$2', [id, studio]))[0];
-  if (!f || f.url || (project && (f.project_id !== project || !f.shared))) throw new HttpError(404, 'That file is not available.');
+  if (!f || f.url || (project && (f.project_id !== project || !f.shared) && !(f.project_id === 'guides' && (given || []).includes(f.id)))) throw new HttpError(404, 'That file is not available.');
   const parts = await q('select data from file_chunks where file_id=$1 order by n', [f.id]);
   const bytes = Buffer.concat(parts.map(p => Buffer.from(p.data instanceof ArrayBuffer ? new Uint8Array(p.data) : p.data)));
   res.set({ 'Content-Disposition': `attachment; filename="${f.name.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(f.name)}`, 'Cache-Control': 'private, no-store' }).sendBytes(bytes);
@@ -1552,9 +1707,10 @@ async function portal(req, fn) {
 }
 app.get('/api/public/portal/:token', limit('pget', 120, 6e4), wrap(async (req, res) => { const r = await portal(req); res.json({ state: r.out.slice }); }));
 // Files the studio chose to share with this client. The link's own project is the only one it can reach.
-const portalProject = async req => { const r = await portal(req, (api, token) => api.call('(p => p ? p.id : null)(projectByToken(a))', token)); if (!r.out.out) throw new HttpError(404, 'This link is not valid.'); return { studio: studioOfToken(req.params.token), project: r.out.out }; };
-app.get('/api/public/portal/:token/files', limit('pget', 120, 6e4), wrap(async (req, res) => { const x = await portalProject(req); res.json({ files: (await filesOf(x.studio, x.project, true)).map(f => ({ id: f.id, name: f.name, size: f.size, url: f.url })) }); }));
-app.get('/api/public/portal/:token/files/:id', limit('pget', 120, 6e4), wrap(async (req, res) => { const x = await portalProject(req); await sendFile(res, x.studio, req.params.id, x.project); }));
+const portalProject = async req => { const r = await portal(req, (api, token) => api.call('(p => p ? { id: p.id, given: p.given || [] } : null)(projectByToken(a))', token)); if (!r.out.out) throw new HttpError(404, 'This link is not valid.'); return { studio: studioOfToken(req.params.token), project: r.out.out.id, given: (r.out.out.given || []).map(String) }; };
+app.get('/api/public/portal/:token/files', limit('pget', 120, 6e4), wrap(async (req, res) => { const x = await portalProject(req); const list = await filesOf(x.studio, x.project, true), mine = x.given.length ? (await filesOf(x.studio, 'guides')).filter(f => x.given.includes(f.id)) : [];   // guides a workflow gave this client
+  res.json({ files: list.concat(mine).map(f => ({ id: f.id, name: f.name, size: f.size, url: f.url })) }); }));
+app.get('/api/public/portal/:token/files/:id', limit('pget', 120, 6e4), wrap(async (req, res) => { const x = await portalProject(req); await sendFile(res, x.studio, req.params.id, x.project, x.given); }));
 app.post('/api/public/portal/:token/ops', limit('pops', 60, 6e4), wrap(async (req, res) => {
   const ops = (Array.isArray((req.body || {}).ops) ? req.body.ops : []).slice(0, 10), meta = { ip: req.ip, agent: String(req.get('user-agent') || '').slice(0, 160) };
   const r = await portal(req, (api, token) => { for (const op of ops) { const err = api.call('portalOp(a.t, a.op, a.meta, a.c)', { t: token, op, meta, c: pubCfg(api.cfg) }); if (err) return err; } return ''; });
@@ -1844,19 +2000,29 @@ app.get('/api/connect/calendly/links', auth, owner, limit('callinks', 30, 36e5),
   res.json({ main: ok(me.scheduling_url) ? me.scheduling_url : '', types: list.filter(t => ok(t.scheduling_url)).slice(0, 19).map(t => ({ name: String(t.name || 'Event').slice(0, 60), url: t.scheduling_url })) });
 }));
 app.delete('/api/connect/calendly', auth, owner, sameSite, wrap(async (req, res) => { const sid = req.user.studio_id, c = await studioCfg(sid); if (c.calendlyHook && c.calendlyToken) await calendlyReq(c.calendlyToken, 'DELETE', c.calendlyHook).catch(() => { }); for (const k of ['calendly_token', 'calendly_key', 'calendly_hook']) await putSecret(sid, k, ''); res.json(await mePayload(req)); }));
-const AI_SYSTEM = 'You help a wedding photographer or videographer write emails to their clients. Follow the instructions in the message. Reply with plain text only.';
-app.post('/api/ai/draft', auth, staff, sameSite, limit('ai', 40, 6e5), wrap(async (req, res) => {
-  const cfg = await studioCfg(req.user.studio_id), prompt = String((req.body || {}).prompt || '').slice(0, 12000); if (!cfg.ai) throw new HttpError(400, 'AI drafting is not set up yet. Setup, then Connections.'); if (prompt.length < 20) throw new HttpError(400, 'There was nothing to write from.');
+const AI_SYSTEM = 'You help the owner of a small business write emails to their clients. Follow the instructions in the message. Reply with plain text only.';
+// One question to the studio's own Claude or ChatGPT account, with the key they saved. Returns the text.
+async function aiWrite(cfg, prompt) {
   let r, text = '';
   if (cfg.aiProvider === 'anthropic') {
-    r = await fetch((VARS.ANTHROPIC_API_URL || 'https://api.anthropic.com') + '/v1/messages', { method: 'POST', headers: { 'x-api-key': cfg.aiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' }, body: JSON.stringify({ model: cfg.aiModel || 'claude-haiku-5-5', max_tokens: 700, system: AI_SYSTEM, messages: [{ role: 'user', content: prompt }] }) });
+    r = await fetch((VARS.ANTHROPIC_API_URL || 'https://api.anthropic.com') + '/v1/messages', { method: 'POST', headers: { 'x-api-key': cfg.aiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' }, body: JSON.stringify({ model: cfg.aiModel || 'claude-haiku-5-5', max_tokens: 700, system: AI_SYSTEM, messages: [{ role: 'user', content: prompt }] }), signal: AbortSignal.timeout(45000) });
     const j = await r.json().catch(() => ({})); text = r.ok ? ((j.content || []).find(x => x.type === 'text') || {}).text || '' : ''; if (!r.ok) throw new HttpError(400, aiError(r.status, (j.error || {}).message));
   } else {
-    r = await fetch((VARS.OPENAI_API_URL || 'https://api.openai.com') + '/v1/chat/completions', { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.aiKey, 'content-type': 'application/json' }, body: JSON.stringify({ model: cfg.aiModel || 'chat-latest', messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }] }) });
+    r = await fetch((VARS.OPENAI_API_URL || 'https://api.openai.com') + '/v1/chat/completions', { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.aiKey, 'content-type': 'application/json' }, body: JSON.stringify({ model: cfg.aiModel || 'chat-latest', messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }] }), signal: AbortSignal.timeout(45000) });
     const j = await r.json().catch(() => ({})); text = r.ok ? ((((j.choices || [])[0] || {}).message || {}).content || '') : ''; if (!r.ok) throw new HttpError(400, aiError(r.status, (j.error || {}).message));
   }
-  if (!String(text).trim()) throw new HttpError(400, 'The AI sent back nothing. Try again.'); res.json({ text: String(text).slice(0, 8000) });
+  if (!String(text).trim()) throw new HttpError(400, 'The AI sent back nothing. Try again.'); return String(text).slice(0, 8000);
+}
+app.post('/api/ai/draft', auth, staff, sameSite, limit('ai', 40, 6e5), wrap(async (req, res) => {
+  const cfg = await studioCfg(req.user.studio_id), prompt = String((req.body || {}).prompt || '').slice(0, 12000); if (!cfg.ai) throw new HttpError(400, 'AI drafting is not set up yet. Setup, then Connections.'); if (prompt.length < 20) throw new HttpError(400, 'There was nothing to write from.');
+  res.json({ text: await aiWrite(cfg, prompt) });
 }));
+/* First replies in the owner's voice, only when they ticked that box and saved their own AI key. The AI is asked outside the
+   studio's own save, so nothing waits for it. If it fails, the reply Elevate wrote stays as it is. */
+async function aiReplies(sid, asks) {
+  const cfg = await studioCfg(sid); for (const x of asks) { let text = ''; if (cfg.ai) try { text = await aiWrite(cfg, x.prompt); } catch (e) { console.error('reply in their voice', e.message); }
+    await withStudio(sid, null, api => api.call('replyPolish(a)', { id: x.id, base: x.base, text })); }
+}
 const aiError = (status, msg) => (status === 401 || status === 403 ? 'Your AI provider did not accept the key. Check it in Setup, then Connections.' : status === 404 ? 'Your AI provider does not know that model name. Change it in Setup, then Connections.' : status === 429 ? 'Your AI provider says you are out of credit or sending too fast. Check your account with them.' : 'The AI provider could not write that: ' + String(msg || status).slice(0, 140));
 
 /* ---------- photos used in proposal pages ----------
@@ -1887,7 +2053,9 @@ let latestMem = null, latestMemAt = 0;
 async function latestKnown() { if (Date.now() - latestMemAt > 10 * 6e4) { try { latestMem = JSON.parse((await getMeta('latest')) || 'null'); } catch (e) { latestMem = null; } latestMemAt = Date.now(); } return latestMem; }
 // How updates reach this copy. `copy` is true for a GitHub copy that Cloudflare builds (the one-click install); `on` says
 // its nightly update job is in place. The job's text goes to the owner's Status page only while it is still missing.
-const GIT = (() => { const b = BUILD || {}, repo = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(String(b.repo || '')) ? b.repo : ''; return { copy: !!(b.ci && repo), ci: !!b.ci, repo, branch: /^[A-Za-z0-9._\/-]{1,80}$/.test(String(b.branch || '')) ? b.branch : 'main', on: !!(b.ci && repo && b.auto), flow: String(b.flow || '').slice(0, 6000) }; })();
+const GIT = (() => { const b = BUILD || {}, repo = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(String(b.repo || '')) ? b.repo : ''; return { copy: !!(b.ci && repo), ci: !!b.ci, repo, branch: /^[A-Za-z0-9._\/-]{1,80}$/.test(String(b.branch || '')) ? b.branch : 'main', on: !!(b.ci && repo && b.auto), flow: String(b.flow || '').slice(0, 6000), cfg: b.cfg === 'wrangler.json' ? 'wrangler.json' : 'wrangler.jsonc', store: String(b.store || '').slice(0, 7000) }; })();
+// How this copy switches on photo storage: through its own GitHub copy when it was installed with the button, else with Claude in its folder.
+app.get('/api/galleries-setup', auth, owner, wrap(async (req, res) => res.json({ on: !!VARS.GALLERY, ci: GIT.ci, repo: GIT.repo, branch: GIT.branch, cfg: GIT.cfg, text: GIT.ci ? GIT.store : '' })));
 async function updateFor() { const l = await latestKnown(); return l && newer(l.version, VERSION) ? { version: l.version, notes: l.notes, url: l.url, date: l.date } : null; }
 async function checkUpdate() {
   const url = String(VARS.UPDATE_URL || '').trim(); if (!/^https:\/\//.test(url) && !(VARS.ALLOW_PRIVATE_HOOKS === '1' && /^http:\/\//.test(url))) return null;
@@ -1988,8 +2156,8 @@ app.post('/api/public/book/:slug', limit('book', 10, 6e5), wrap(async (req, res)
     if (plan.error) { const r0 = await withStudio(s.id, baseUrl(req), api => api.call('bookSlice(a.c, a.type, a.change)', { c: pubCfg(api.cfg), type, change })); return res.json({ state: r0.out, error: plan.error }); }
     hostId = plan.host;
     if (plan.zoom) { cfg = await studioCfg(s.id);
-      if (!cfg.composioKey) zoomNote = 'Composio is not connected, so no Zoom meeting was made.'; else if (!plan.zoomOn) zoomNote = 'This host has not connected Zoom, so no meeting was made.';
-      else try { zoom = await zoomMake(s.id, cfg, plan.host, plan); } catch (e) { zoomNote = String(e.message || 'Zoom could not make the meeting.').slice(0, 150); } }
+      if (!cfg.composioKey) zoomNote = `Composio is not connected, so no ${videoName(plan)} meeting was made.`; else if (!plan.zoomOn) zoomNote = `This host has not connected ${videoName(plan)}, so no meeting was made.`;
+      else try { zoom = await videoMake(s.id, cfg, plan.host, plan); } catch (e) { zoomNote = String(e.message || videoName(plan) + ' could not make the meeting.').slice(0, 150); } }
   }
   const r = await withStudio(s.id, baseUrl(req), api => ({
     error: change ? api.call('bookChange(a)', { token: change, action: b.action, date: b.date, slot: b.slot }) : api.call('bookOp(a)', { typeId: b.typeId, date: b.date, slot: b.slot, name: b.name, email: b.email, notes: b.notes, answers: b.answers, tracking: b.tracking, hostId, zoom, zoomNote }),
@@ -1997,6 +2165,7 @@ app.post('/api/public/book/:slug', limit('book', 10, 6e5), wrap(async (req, res)
   }));
   if (zoom && r.out.error && /^\d{6,20}$/.test(zoom.id)) await zoomCall(cfg, zoomUserFor(s.id, hostId), 'ZOOM_DELETE_A_MEETING', { meeting_id: zoom.id }).catch(() => { });   // the time went to someone else: remove the meeting just made
   if (change && !r.out.error) { const c2 = await studioCfg(s.id); if (c2.composio) await zoomSync(s.id, c2).catch(() => { }); }
+  if (!r.out.error) bg((async () => { const c3 = await studioCfg(s.id); if (c3.composio) await gcalSync(s.id, c3); })());   // into the host's Google Calendar, without making the client wait
   res.json({ state: r.out.slice, error: r.out.error || '' });
 }));
 app.get('/api/public/form/:token', limit('pget', 120, 6e4), wrap(async (req, res) => {
@@ -2006,7 +2175,7 @@ app.get('/api/public/form/:token', limit('pget', 120, 6e4), wrap(async (req, res
 // What a visitor needs to fill in a form, or null. Reads the settings and the forms only, never the leads.
 async function formOpen(token, base) {
   const see = api => api.call('publicFormView(a)', token), sid = studioOfToken(token);
-  const r = (await peekStudio('id', sid, base, ['settings', 'forms'], see).catch(() => null)) || (await withStudio(sid, base, see).catch(() => ({ out: null }))); if (!r.out) return null;
+  const r = (await peekStudio('id', sid, base, ['settings', 'forms', 'workflows'], see).catch(() => null)) || (await withStudio(sid, base, see).catch(() => ({ out: null }))); if (!r.out) return null;
   const ph = r.out.lookup && r.cfg.twilio ? r.out.lookup : ''; delete r.out.lookup; r.out.stamp = formStamp(token, ph); return r.out;
 }
 /* The form page in one piece: the page, its two scripts and the form itself, so a visitor waits for one answer instead of four.
@@ -2096,8 +2265,9 @@ app.get('/api/v1/me', limit('api', 120, 6e4), apiAuth, wrap(async (req, res) => 
 
 /* ---------- galleries (src/gallery.js). The storage bucket is optional: without it the rest of the CRM is unchanged. ---------- */
 mountSite(app, { q, auth, staff, owner, sameSite, limit, wrap, HttpError, baseUrl, studioBySlug, front: siteFront, gate: siteGate, init, checkUrl: host => VARS.SITE_CHECK_URL || 'https://' + host + '/healthz', data: async (sid, base, draft) => (await withStudio(sid, base, draft ? api => api.call('siteData(true)') : api => api.call('siteData()'))).out });
-mountGalleries(app, { q, auth, staff, sameSite, limit, wrap, HttpError, baseUrl, page, rid, tokenOk, studioOfToken, seeSet, bucket: () => VARS.GALLERY || null,
+mountGalleries(app, { q, auth, staff, sameSite, limit, wrap, HttpError, baseUrl, page, rid, tokenOk, studioOfToken, seeSet, big: () => VARS.GALLERY || null, bucket: () => { const small = smallStore({ q, HttpError }); return VARS.GALLERY ? bothStores(VARS.GALLERY, small) : small; },
   projectOk: async (sid, pid) => !!(await withStudio(sid, null, api => api.call('!!proj(a)', pid))).out,
+  galleryPage: async (sid, a) => (await withStudio(sid, null, api => api.call('galleryPage(a)', a))).out,
   studioFace: async sid => { const face = (await withStudio(sid, null, api => api.call('galleryFace()'))).out, cfg = await studioCfg(sid); if (!cfg.stripe) face.store = null; face.pays = !!cfg.stripe; return face; },   // the store needs card payments connected
   shop: { film: async (sid, base, d) => (await withStudio(sid, base, api => api.call('filmOrder(a)', d))).out, films: async (sid, d) => (await withStudio(sid, null, api => api.call('filmsPaid(a)', d))).out || [],
     create: async (sid, base, d) => (await withStudio(sid, base, api => api.call('orderCreate(a)', d))).out, view: async (sid, d) => (await withStudio(sid, null, api => api.call('orderView(a)', d))).out, allows: async (sid, d) => (await withStudio(sid, null, api => api.call('orderAllows(a)', d))).out,
@@ -2133,7 +2303,7 @@ async function everyMinute(when) {
   await nudgeCarts().catch(e => console.error('cart reminders failed', e.message));
   for (const s of await q('select id from studios')) {
     await nightlyBackup(s.id).catch(e => console.error('backup failed for', s.id, e.message));   // before anything changes today
-    await withStudio(s.id, null, async api => { api.call('(ensureTokens(mkToken), tick(), true)'); await deliverCampaigns(api); }, null, { autopay: true }).catch(e => console.error('scheduled run failed for', s.id, e.message));
+    const ran = await withStudio(s.id, null, async api => { api.call('(ensureTokens(mkToken), tick(), true)'); await deliverCampaigns(api); return api.call('replyAsks(2)'); }, null, { autopay: true }).catch(e => console.error('scheduled run failed for', s.id, e.message)); if (ran && ran.out && ran.out.length) await aiReplies(s.id, ran.out).catch(e => console.error('first replies', e.message));
     if (pull) await pullCalendar(s.id).catch(() => { });
     if (mail) await pullMail(s.id).catch(() => { });
   }
@@ -2145,7 +2315,7 @@ async function everyMinute(when) {
     await setMeta('daily', day);
     await checkUpdate().catch(e => console.error('update check', e.message));
     const t = new Date().toISOString();
-    await q('delete from attempts where reset_at < $1', [t]); await q('delete from pending_login where expires_at < $1', [t]);
+    await q('delete from attempts where reset_at < $1', [t]); await q('delete from pending_login where expires_at < $1', [t]); await q('delete from password_resets where expires_at < $1', [new Date(Date.now() - 36e5).toISOString()]);
     await q("delete from logins where at < now() - interval '90 days'"); await q("delete from sent where at < now() - interval '30 days'");
   }
   dailyDone = VARS.UPDATE_EVERY_RUN === '1' ? '' : day;

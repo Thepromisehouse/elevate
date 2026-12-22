@@ -3,15 +3,15 @@
    The preview on the right is the real renderer from forms.js inside its own box, so what you see is what clients get.
    Text on it can be typed into, fields can be dragged, and the Flow map shows where each answer leads. */
 
-const FIELD_MAPS = [['', 'Do not copy anywhere'], ['contact.name', 'Contact name'], ['contact.partnerName', "Partner's name"], ['contact.email', 'Contact email'], ['contact.phone', 'Contact phone'], ['contact.address', 'Mailing address'], ['project.eventDate', 'Event date'], ['project.venue', 'Location'], ['project.services', 'Services wanted'], ['project.budget', 'Budget'], ['project.source', 'Lead source'], ['project.notes', 'Project notes']];
+const FIELD_MAPS = [['', 'Do not copy anywhere'], ['contact.name', 'Contact name'], ['contact.partnerName', "Partner's name"], ['contact.email', 'Contact email'], ['contact.phone', 'Contact phone'], ['contact.address', 'Mailing address'], ['project.eventDate', 'Event date'], ['project.venue', 'Location'], ['project.services', 'Services wanted'], ['project.budget', 'Budget'], ['project.source', 'Lead source'], ['project.referrer', 'Who referred them'], ['project.notes', 'Project notes']];
 /* Which sections a group opens. The left side has no tabs: every setting is in one list of sections that fold open. */
 const FB_GROUPS = { fields: ['General', 'Add a field', 'Fields'], design: ['Match my website', 'Colors', 'Submit button'], after: ['Calendar', 'After someone submits', 'Skip ahead or end the form early', 'Send an event to Meta', 'Spam protection', 'Ad tracking', 'Custom code'], share: ['Share'] };
 let FB = null, FBX = { sel: null, dirty: false, open: {}, view: 'build', mode: 'edit', step: 0 };
-const cfLook = () => (S.settings.studio && S.settings.studio.look) || 'prism';
+const cfLook = () => clientLook() || 'prism';   // a form follows the client pages, not the CRM
 const fbTypeName = t => (CF_TYPES.find(x => x[0] === t) || [t, t])[1];
 
 /* ---------- list ---------- */
-VIEWS.forms = () => `<div class="page-head"><div><h1>Forms</h1><p>Build any form and call it what you like. It can bring new leads into your pipeline, or collect answers from people you already work with.</p></div><div class="row"><button class="btn primary" data-act="form.new" id="form-new">New form</button></div></div>
+VIEWS.forms = () => `<div class="page-head"><div><h1>Forms</h1><p>Build any form and call it what you like. It can bring new leads into your pipeline, or collect answers from people you already work with.</p></div><div class="row"><button class="btn" data-act="cfi.open" id="form-mine">Use the form on my website</button><button class="btn primary" data-act="form.new" id="form-new">New form</button></div></div>
   <div class="stack tight" style="max-width:860px">${S.forms.map(f => { const n = S.formSends.filter(x => x.formId === f.id && x.status === 'submitted').length, q = f.fields.filter(x => !CF_LAYOUT.includes(x.type) && x.type !== 'hidden').length, url = HOSTED && f.kind === 'lead' && f.token ? PORTAL_BASE + '/f/' + f.token : '';
     return `<div class="card frow" data-form-row="${f.id}"><div class="grow"><b>${esc(f.name)}</b><div class="small muted">${f.kind === 'lead' ? 'Adds new leads' : 'For people you already work with'} · ${q} question${q === 1 ? '' : 's'} · ${n} response${n === 1 ? '' : 's'}</div></div>${url ? `<button class="btn sm ghost" data-act="copy" data-text="${esc(url)}">Copy link</button><a class="btn sm ghost" href="${esc(url)}" target="_blank" rel="noopener">Open</a>` : f.kind === 'lead' ? `<button class="btn sm ghost" data-act="form.public" data-id="${f.id}">Test</button>` : ''}${f.kind === 'lead' && f.token && HOSTED ? `<button class="btn sm ghost" data-act="form.results" data-id="${f.id}">Results</button>` : ''}<button class="btn sm" data-act="form.edit" data-id="${f.id}">Edit</button></div>`; }).join('')}</div>
   ${HOSTED ? '' : '<div class="note" style="margin-top:14px">This preview runs inside Claude, so a form has no public link here. In the Cloudflare version every form that adds leads gets a share link and a code snippet to embed it on your website.</div>'}`;
@@ -39,7 +39,7 @@ ACT['form.new'] = d => {
   if (S.forms.some(x => x.name === f.name)) { let n = 2; while (S.forms.some(x => x.name === f.name + ' ' + n)) n++; f.name += ' ' + n; }
   closeModal(); S.forms.push(f); commit(); fbOpen(f.id);
 };
-function fbOpen(id) { const f = S.forms.find(x => x.id === id); if (!f) return go('forms'); FB = clone(f); FB.style = FB.style || {}; FB.fields = FB.fields || []; FB.booking = FB.booking || {}; FB.metaRules = FB.metaRules || []; FB.rules = FB.rules || []; FB.spam = Object.assign({ dup: true, check: true }, FB.spam || {}); FBX = { sel: null, dirty: false, open: {}, view: 'build', mode: 'edit', step: 0 }; go('form-edit'); }
+function fbOpen(id) { const f = S.forms.find(x => x.id === id); if (!f) return go('forms'); FB = clone(f); FB.style = FB.style || {}; FB.fields = FB.fields || []; FB.booking = FB.booking || {}; FB.list = FB.list || {}; FB.metaRules = FB.metaRules || []; FB.rules = FB.rules || []; FB.spam = Object.assign({ dup: true, check: true }, FB.spam || {}); FBX = { sel: null, dirty: false, open: {}, view: 'build', mode: 'edit', step: 0 }; go('form-edit'); }
 ACT['form.edit'] = d => fbOpen(d.id);
 ACT['form.results'] = d => { fbOpen(d.id); if (FB) { FBX.view = 'stats'; fbStatsLoad(true); render(); } };
 
@@ -141,11 +141,11 @@ const bmFont = n => CF_FONTS.find(f => f.toLowerCase() === String(n || '').toLow
 function bmBox(target, bare) {
   if (!HOSTED || typeof api !== 'function') return '';
   const g = BM.got, sw = (c, l) => `<span class="bm-sw"><i style="background:${esc(c)}"></i>${esc(l)}</span>`, hf = g && bmFont(g.headFont), bf = g && bmFont(g.bodyFont), other = g && [g.headFont, g.bodyFont].filter((f, i, a) => f && !bmFont(f) && a.indexOf(f) === i);
-  return `${bare ? '<div class="bm">' : '<div class="card bm"><div class="card-head"><h2>Match my website</h2></div>'}<p class="small muted" style="margin-bottom:10px">Reads your website and picks out its colors, fonts and logo. You see the result before anything changes.</p>
+  return `${bare ? '<div class="bm">' : '<div class="card bm"><div class="card-head"><h2>Match my website</h2></div>'}<p class="small muted" style="margin-bottom:10px">Reads your website and picks out its colors, fonts and logo. You see the result before anything changes.${target === 'brand' ? ' <button type="button" class="linkish" data-act="sw.open" id="bm-more" style="text-decoration:underline">Read my packages, prices and questions too</button>' : ''}</p>
     <div class="row nowrap"><input class="inp grow" id="bm-url" value="${esc(BM.url || S.settings.studio.website || '')}" placeholder="yourwebsite.com" aria-label="Your website address"><button type="button" class="btn" data-act="bm.read" data-target="${target}" ${BM.busy ? 'disabled' : ''}>${BM.busy ? 'Reading…' : 'Read my website'}</button></div>
-    ${BM.err ? `<p class="small" style="color:var(--bad);margin-top:8px">${esc(BM.err)}</p>` : ''}
+    ${BM.err ? `<div class="note" id="bm-shot" style="margin-top:10px"><div><p class="small"><b>${esc(BM.err)}</b></p><p class="small" style="margin:4px 0 10px">Use a picture of your website instead. Open your home page, take a screenshot, and add it here. Elevate takes the colors from it. The picture stays on your device.</p><label class="btn sm primary"><input type="file" accept="image/*" hidden data-chg="bm.shot" id="bm-file">Add a screenshot</label></div></div>` : ''}
     ${g ? `<div class="bm-got"><div class="row" style="gap:14px;margin:12px 0 8px">${sw(g.bg, 'Background')}${sw(g.surface, 'Cards')}${sw(g.ink, 'Text')}${sw(g.accent, 'Buttons')}</div>
-      <p class="small">${hf || bf ? `Fonts: ${esc([hf && hf + ' (headings)', bf && bf + ' (text)'].filter(Boolean).join(', '))}.` : 'Fonts: keeping yours.'}${other && other.length ? ` Your site uses ${esc(other.join(' and '))}, which ${other.length === 1 ? 'is' : 'are'} not in the font list, so ${other.length === 1 ? 'that one stays' : 'those stay'} as now.` : ''}${g.logo ? ' A logo was found.' : ' No logo was found.'}</p>
+      <p class="small">${g.pic ? '' : hf || bf ? `Fonts: ${esc([hf && hf + ' (headings)', bf && bf + ' (text)'].filter(Boolean).join(', '))}.` : 'Fonts: keeping yours.'}${other && other.length ? ` Your site uses ${esc(other.join(' and '))}, which ${other.length === 1 ? 'is' : 'are'} not in the font list, so ${other.length === 1 ? 'that one stays' : 'those stay'} as now.` : ''}${g.pic ? ' A picture does not say which fonts or logo you use. Pick those below.' : g.logo ? ' A logo was found.' : ' No logo was found.'}</p>
       <div class="row" style="margin-top:10px"><button type="button" class="btn primary" data-act="bm.use" data-target="${target}">${target === 'form' ? 'Use on this form' : target === 'proposal' ? 'Use on this page' : 'Use these'}</button><button type="button" class="btn ghost" data-act="bm.clear">Not now</button></div></div>` : ''}</div>`;
 }
 ACT['bm.read'] = async d => {
@@ -154,6 +154,17 @@ ACT['bm.read'] = async d => {
   try { BM.got = await api('POST', '/api/brand/match', { url: BM.url }); } catch (e) { BM.err = e.message || 'That website could not be read.'; }
   BM.busy = false; render();
 };
+/* The colors of a website, taken from a screenshot in this browser. Only flat areas count (a pixel that matches its neighbours), so a photo on the
+   page does not decide anything: backgrounds, bars, buttons and letters are flat, photos are not. */
+function bmPicture(px, w, h) {
+  const at = (x, y) => (y * w + x) * 4, flat = {}, any = {}, put = (m, k, i) => { const o = m[k] || (m[k] = { n: 0, r: 0, g: 0, b: 0 }); o.n++; o.r += px[i]; o.g += px[i + 1]; o.b += px[i + 2]; }, near = (i, j) => Math.abs(px[i] - px[j]) + Math.abs(px[i + 1] - px[j + 1]) + Math.abs(px[i + 2] - px[j + 2]) < 5;
+  for (let y = 0; y < h - 2; y++) for (let x = 0; x < w - 2; x++) { const i = at(x, y), k = (px[i] >> 4) + ',' + (px[i + 1] >> 4) + ',' + (px[i + 2] >> 4); put(any, k, i); if (near(i, at(x + 2, y)) && near(i, at(x, y + 2)) && near(i, at(x + 1, y + 1))) put(flat, k, i); }
+  const list = m => Object.values(m).map(o => ({ n: o.n, c: '#' + [o.r, o.g, o.b].map(v => Math.round(v / o.n).toString(16).padStart(2, '0')).join('') })).sort((a, b) => b.n - a.n), F = list(flat), A = list(any), min = w * h * 0.0015, con = (a, b) => { const x = bmLum(a), y = bmLum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); }, sat = c => { const v = [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16)), mx = Math.max(...v); return mx ? (mx - Math.min(...v)) / mx : 0; };
+  if (!F.length || F[0].n < min) return null; const big = F.filter(x => x.n >= min), light = big.find(x => bmLum(x.c) > 0.6), bg = (light && light.n > big[0].n * 0.12 ? light : big[0]).c;
+  const ink = (A.find(x => con(x.c, bg) >= 9 && sat(x.c) < 0.6) || A.find(x => con(x.c, bg) >= 7) || { c: bmLum(bg) > 0.4 ? '#111111' : '#ffffff' }).c, accent = (big.find(x => x.c !== bg && sat(x.c) >= 0.2 && con(x.c, bg) >= 1.8) || big.find(x => x.c !== bg && con(x.c, bg) >= 3) || { c: ink }).c;
+  return { bg, ink, accent, surface: bmLum(bg) > 0.4 ? bmMix(bg, '#ffffff', 0.6) : bmMix(bg, '#ffffff', 0.07), bodyFont: '', headFont: '', fonts: [], logo: '', pic: true };
+}
+CHG['bm.shot'] = async (v, d, el) => { const f = el.files && el.files[0]; if (!f) return; try { const b = await createImageBitmap(f), k = Math.min(1, 900 / b.width), c = document.createElement('canvas'); c.width = Math.round(b.width * k); c.height = Math.min(6000, Math.round(b.height * k)); const x = c.getContext('2d'); x.drawImage(b, 0, 0, c.width, Math.round(b.height * k)); const g = bmPicture(x.getImageData(0, 0, c.width, c.height).data, c.width, c.height); if (!g) throw new Error('none'); BM.got = g; BM.err = ''; render(); } catch (e) { toast('No colors could be read from that picture. Try a screenshot of a page with more plain background on it.', 'bad'); } };
 ACT['bm.clear'] = () => { BM.got = null; BM.err = ''; render(); };
 ACT['bm.use'] = d => {
   const g = BM.got; if (!g || ![g.bg, g.ink, g.accent, g.surface].every(c => /^#[0-9a-f]{6}$/.test(c))) return; const hf = bmFont(g.headFont), bf = bmFont(g.bodyFont);
@@ -163,7 +174,8 @@ ACT['bm.use'] = d => {
     Object.assign(FB.style, { pageBg: g.bg, formBg: g.surface, text: g.ink, label: g.ink, muted: bmMix(g.ink, g.surface, 0.35), fieldBg: g.surface, fieldBorder: bmMix(g.ink, g.surface, 0.72), fieldText: g.ink, accent: g.accent, btnBg: g.accent, btnText: bmLum(g.accent) > 0.4 ? '#111111' : '#ffffff' });
     if (hf) FB.style.headFont = hf; if (bf) FB.style.font = bf; if (g.logo && !FB.style.logo) FB.style.logo = g.logo; fbTouch(); toast('Applied to this form. Save the form to keep it.');
   } else {
-    const b = czGroup('brand'); Object.assign(b, { accent: g.accent, bg: g.bg, surface: g.surface, ink: g.ink }); if (hf) b.headFont = hf; if (bf) b.font = bf; if (g.logo && !b.logo) b.logo = g.logo; toast('Brand updated'); commit();
+    const b = czGroup('brand'); if (!brandSet(b) && b.forms == null) b.forms = 'on'; if (!b.accent && !b.bg && !b.ink) b.only = 'clients';   // a website's colors are for clients; the CRM keeps its own theme unless the owner ticks the box
+    Object.assign(b, { accent: g.accent, bg: g.bg, surface: g.surface, ink: g.ink }); if (hf) b.headFont = hf; if (bf) b.font = bf; if (g.logo && !b.logo) b.logo = g.logo; toast(b.only === 'clients' ? 'Your client pages now use these. Your CRM keeps its own theme.' : 'Brand updated'); commit();
   }
   BM.got = null; render();
 };
@@ -175,11 +187,15 @@ function fbText(title, k, fontKey, fonts, bold, lo, hi, note) {
     <div class="fbx-tgs">${tg(k + 'Bold', s[k + 'Bold'] ? s[k + 'Bold'] === 'on' : bold, 'B', 'Bold', 'font-weight:800')}${tg(k + 'Italic', s[k + 'Italic'] === 'on', 'I', 'Italic', 'font-style:italic')}${tg(k + 'Under', s[k + 'Under'] === 'on', 'U', 'Underline', 'text-decoration:underline')}</div></div></div>`;
 }
 ACT['fb.tg'] = d => { FB.style[d.k] = d.on ? 'off' : 'on'; fbTouch(); render(); };
+const fbPalStyle = x => ({ pageBg: x[2], formBg: x[3], text: x[4], label: x[4], muted: bmMix(x[4], x[3], 0.35), fieldBg: x[3], fieldBorder: bmMix(x[4], x[3], 0.72), fieldText: x[4], accent: x[5], btnBg: x[5], btnText: bmLum(x[5]) > 0.4 ? '#111111' : '#ffffff', ...(x[6] ? { headFont: x[6] } : {}), ...(x[7] ? { font: x[7] } : {}) });
+const fbPalNow = () => (pals().find(x => { const s = fbPalStyle(x); return ['pageBg', 'formBg', 'text', 'btnBg'].every(k => FB.style[k] === s[k]); }) || [''])[0];
+ACT['fb.pal'] = d => { const x = pals().find(y => y[0] === d.k), s = fbPalStyle(x); if (fbPalNow() === d.k) Object.keys(s).forEach(k => delete FB.style[k]); else Object.assign(FB.style, s); fbTouch(); render(); };
 function fbDesignSecs() {
   const st = cfStyle(FB, cfLook()), fonts = [['', 'Theme font'], ['system', 'System font']].concat(myFontOpts(), CF_FONTS.map(f => [f, f])), bm = bmBox('form', true);
   const own = Object.keys(FB.style || {}).filter(k => k !== 'btnLabel' && k !== 'titleOn' && k !== 'showIntro' && FB.style[k] !== '' && FB.style[k] != null).length > 0 || !!FB.css, lookName = typeof lookOf === 'function' ? lookOf(cfLook()).name : '';
-  return `<p class="small fb-look-now">${own ? 'This form has its own design changes.' : `This form matches your Elevate look${lookName ? ' (' + esc(lookName) + ')' : ''}. Change that look under Setup, Customize, and every form follows.`}</p>
+  return `<p class="small fb-look-now">${own ? 'This form has its own design changes.' : brandNow().forms === 'on' && brandSet(brandNow()) ? 'This form follows your brand. Change it once under Customize, Brand, and every form changes with it.' : `This form matches your client pages${lookName ? ' (' + esc(lookName) + ')' : ''}. Your CRM can stay dark while your forms are light: pick colors here for this form, or change every form under Setup, Customize, What clients see.`}</p>
     ${own ? '<div class="row" style="margin-bottom:10px"><button type="button" class="btn sm" data-act="fb.resetStyle">Go back to my look</button></div>' : ''}
+    <div id="fb-pals"><b class="small">Pick colors for this form</b>${palTiles('fb.pal', fbPalNow())}</div>
     ${bm ? `<div class="fb-look-site">${bm}</div>` : ''}
     <p class="small muted fb-fine">Fine-tune the design (optional)</p>
     ${fbSec('Answer choices', fbOptBody(), false, { key: 'Answer choices' })}
@@ -266,6 +282,24 @@ function fbAfterBody() {
     ${fbIn('Or send them to a page on your website (optional)', 'redirect', FB.redirect, { full: 1, attrs: 'placeholder="https://yourwebsite.com/thank-you"', help: 'Leave empty to show the thank-you message.' })}
     ${fbEnds() ? fbIn('Heading when an answer ends the form early', 'endTitle', FB.endTitle, { full: 1, attrs: 'placeholder="Thank you"' }) + fbArea('Message when an answer ends the form early', 'endBody', FB.endBody, { h: 70, attrs: 'placeholder="Based on your answers, we are not the right fit. Thank you for your interest."' }) : ''}</div>`;
 }
+/* Email list: people who send this form join it. With "only if they tick a box", the box is an ordinary question on the form
+   (listAgree marks it), so it can be moved and reworded like any other. */
+function fbListBox() {
+  const has = FB.fields.findIndex(x => x.listAgree); if (FB.list.mode === 'agree' && has < 0) { const at = FB.fields.length; FB.fields.splice(at, 0, { id: uid('fl'), type: 'checkbox', label: 'Yes, email me tips and offers. I can unsubscribe any time.', map: '', required: false, options: [], listAgree: true }); }
+  else if (FB.list.mode !== 'agree' && has >= 0) fbStruct(() => FB.fields.splice(has, 1));
+}
+// Everyone who already sent this form and is not on the list yet.
+function fbListPast() {
+  const have = new Set((S.subscribers || []).map(s => s.email)), out = new Map(); S.formSends.forEach(x => { if (x.formId !== FB.id || x.part || x.status !== 'submitted') return; const p = proj(x.projectId), c = p && contactOf(p), m = String((c && c.email) || '').trim().toLowerCase(); if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(m) && !have.has(m)) out.set(m, c.name || ''); });
+  return [...out];
+}
+function fbListBody() {
+  const L = FB.list || {}, n = L.mode === 'all' ? fbListPast().length : 0;
+  return `<div class="fgrid">${fbSel('Add people to my email list?', 'list.mode', [['', 'No'], ['all', 'Yes, everyone who sends this form'], ['agree', 'Only if they tick a box']], L.mode || '', { full: 1 })}${L.mode ? fbIn('Tag them', 'list.tag', L.tag, { full: 1, attrs: `maxlength="40" placeholder="${esc(FB.name || 'Form name')}"`, help: 'Lets you email just these people, or start a sequence for them.' }) : ''}</div>
+    ${L.mode ? `<p class="small muted" style="margin-top:10px">${L.mode === 'agree' ? 'A tick box was added at the end of your questions. You can move it or change its words.' : 'Every email to your list has an unsubscribe link.'} Someone who unsubscribed ${L.mode === 'agree' ? 'only comes back if they tick the box' : 'stays off the list'}.</p><div class="row" style="margin-top:10px">${n ? `<button type="button" class="btn sm" data-act="fb.listPast" id="fb-list-past">Add the ${n.toLocaleString()} ${n === 1 ? 'person' : 'people'} who already sent it</button>` : ''}<button type="button" class="btn sm ghost" data-act="fb.listGo">Open Email list</button></div>` : ''}`;
+}
+ACT['fb.listPast'] = () => { const all = fbListPast(), tag = String(FB.list.tag || FB.name || '').trim(); let n = 0; all.forEach(([email, name]) => { const r = listJoin({ email, name, tags: [tag], source: 'Form: ' + FB.name }); if (r && r.joined) n++; }); toast(`${n} ${n === 1 ? 'person' : 'people'} added to your email list`); commit(); render(); };
+ACT['fb.listGo'] = () => { V.listTab = 'campaigns'; if (FBX.dirty) return toast('Save the form first.', 'bad'); FB = null; go('list'); };
 /* "Send some people somewhere else": after the form is sent and the lead is saved, people whose answers match go to another
    page. These are the form's rules with then "url"; everyone else gets the thank-you message or the page above. */
 function fbGoBody() {
@@ -329,7 +363,7 @@ function fbSideHTML() {
     + `<div class="fb-end"><button type="button" class="btn sm danger" data-act="form.del" data-id="${FB.id}">Delete this form</button></div>`;
   const groups = [
     ['fields', 'Questions', questions],
-    ['after', 'After sending', (lead ? fbSec('Book a call', fbCalendar(), true, { key: 'Calendar' }) : '') + fbSec('Thank-you message', fbAfterBody(), true, { key: 'After someone submits' }) + (lead ? fbSec('Send some people somewhere else', fbGoBody(), (FB.rules || []).some(r => fbThen(r) === 'url'), { key: 'Other pages' }) : '')],
+    ['after', 'After sending', (lead ? fbSec('Book a call', fbCalendar(), true, { key: 'Calendar' }) : '') + fbSec('Thank-you message', fbAfterBody(), true, { key: 'After someone submits' }) + (lead ? fbSec('Email list', fbListBody(), !!(FB.list || {}).mode, { key: 'Email list' }) : '') + (lead ? fbSec('Send some people somewhere else', fbGoBody(), (FB.rules || []).some(r => fbThen(r) === 'url'), { key: 'Other pages' }) : '')],
     ['share', lead ? 'Add to site' : 'Send it', fbSec(lead ? 'Put it on my site' : 'Send it to a client', fbShareBody(), true, { key: 'Share' })],
     ['adv', 'Advanced', adv]
   ];
@@ -587,6 +621,7 @@ function fbSet(path, el) {
   else if (el.type === 'number') v = v === '' ? '' : Number(v);
   else if (key === 'param') v = String(v).trim().replace(/[^\w.-]/g, '');
   o[key] = v; fbTouch();
+  if (path === 'list.mode') fbListBox();
   if (key === 'type' && CF_CHOICE.includes(v) && !(o.options || []).length) o.options = ['First choice', 'Second choice'];
 }
 document.addEventListener('input', e => {
@@ -625,7 +660,7 @@ function fbInsert(fl, at) { fbStruct(() => FB.fields.splice(at == null ? FB.fiel
 ACT['fb.add'] = d => { const i = FBX.sel && !d.end ? FB.fields.findIndex(f => f.id === FBX.sel) : -1; fbInsert(fbNewField(d.type), i >= 0 ? i + 1 : null); };   // after the field you are on, else at the end
 ACT['fb.utm'] = () => { const have = new Set(FB.fields.filter(f => f.type === 'hidden').map(f => f.param)); let n = 0; CF_TRACKING.forEach(k => { if (have.has(k)) return; FB.fields.push({ id: uid('fl'), type: 'hidden', label: k, param: k, value: '', map: '', required: false, options: [] }); n++; }); fbTouch(); toast(n ? `${n} hidden fields added` : 'The tracking fields are already on this form'); render(); };
 ACT['fb.rm'] = d => { const lost = fbStruct(() => FB.fields.splice(Number(d.i), 1)); FBX.sel = null; FBX.adding = false; fbTouch(); if (lost) toast('A branch that skipped to that page was removed.'); render(); };
-ACT['fb.dup'] = d => { const c = clone(FB.fields[Number(d.i)]); c.id = uid('fl'); fbInsert(c, Number(d.i) + 1); };
+ACT['fb.dup'] = d => { const c = clone(FB.fields[Number(d.i)]); c.id = uid('fl'); delete c.listAgree; fbInsert(c, Number(d.i) + 1); };
 ACT['fb.move'] = d => { const i = Number(d.i), j = i + Number(d.dir); if (j < 0 || j >= FB.fields.length) return; fbStruct(() => FB.fields.splice(j, 0, FB.fields.splice(i, 1)[0])); fbTouch(); render(); };
 ACT['fb.unset'] = d => { delete FB.style[d.k]; fbTouch(); render(); };
 ACT['fb.resetStyle'] = () => { FB.style = {}; FB.css = ''; fbTouch(); render(); };
@@ -656,6 +691,7 @@ ACT['fb.save'] = () => {
   const i = S.forms.findIndex(x => x.id === FB.id), keep = i >= 0 ? S.forms[i] : {}, f = clone(FB);
   f.token = keep.token || f.token; f.redirect = cfUrl(f.redirect); f.name = String(f.name).trim();
   if (f.kind !== 'lead' || !(f.booking && f.booking.when)) delete f.booking; else { f.booking.with = f.booking.with === 'elevate' ? 'elevate' : 'calendly'; f.booking.url = String(f.booking.url || '').trim(); }
+  if (f.kind !== 'lead' || !(f.list && f.list.mode) || (f.list.mode === 'agree' && !f.fields.some(x => x.listAgree))) delete f.list; else f.list = { mode: f.list.mode, tag: String(f.list.tag || '').trim().slice(0, 40) };
   if (f.flow !== 'steps') delete f.flow;
   if (i >= 0) S.forms[i] = f; else S.forms.push(f);
   FBX.dirty = false; toast('Form saved'); commit();
